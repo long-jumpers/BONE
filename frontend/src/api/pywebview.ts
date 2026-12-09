@@ -5,6 +5,7 @@ import {
   ColabHealthInfo,
   InitialDataPayload,
   JobSettings,
+  ReservationDraft,
   ReservationJob,
 } from '../types/models';
 import { BackendApi } from '../types/pywebview';
@@ -236,31 +237,37 @@ export function subscribeToJobStarted(
 }
 
 export function subscribeToQueueUpdate(
-  callback: (jobs: ReservationJob[], activeJobId?: string | null, queueActive?: boolean) => void
+  callback: (
+    jobs: ReservationJob[],
+    activeJobId?: string | null,
+    queueActive?: boolean,
+    outputRoot?: string
+  ) => void
 ): () => void {
   const dedup = new EventDeduplicator(80);
   const emit = (
     jobs: ReservationJob[],
     activeJobId: string | null | undefined,
     queueActive: boolean | undefined,
+    outputRoot: string | undefined,
     source: 'event' | 'legacy'
   ) => {
-    const jobsSig = jobs?.map((j) => `${j.id}_${j.state}_${j.output_path}`).join(',') ?? '';
-    const signature = `queue:${source}:${activeJobId ?? ''}:${queueActive ?? ''}:${jobs?.length ?? 0}:${jobsSig}`;
+    const jobsSig = jobs?.map((j) => `${j.id}_${j.state}_${j.local_rendering ? '1' : '0'}_${j.output_path}`).join(',') ?? '';
+    const signature = `queue:${source}:${activeJobId ?? ''}:${queueActive ?? ''}:${outputRoot ?? ''}:${jobs?.length ?? 0}:${jobsSig}`;
     if (dedup.isDuplicate(signature)) return;
-    callback(jobs, activeJobId, queueActive);
+    callback(jobs, activeJobId, queueActive, outputRoot);
   };
   const handler = (e: Event) => {
     const detail = (e as CustomEvent).detail;
     if (detail) {
-      emit(detail.jobs, detail.active_job_id ?? null, detail.queue_active, 'event');
+      emit(detail.jobs, detail.active_job_id ?? null, detail.queue_active, detail.output_root, 'event');
     }
   };
   window.addEventListener('pywebview:queue-update', handler);
   const oldFn = window.onQueueUpdated;
   window.onQueueUpdated = (jobs) => {
     // Legacy callback carries jobs only; avoid clobbering activeJobId/queueActive with null/false
-    emit(jobs, undefined, undefined, 'legacy');
+    emit(jobs, undefined, undefined, undefined, 'legacy');
     if (oldFn) oldFn(jobs);
   };
   return () => {
@@ -449,6 +456,8 @@ class BrowserMockBackend implements BackendApi {
   private _isProcessing = false;
   private _simTimer: number | null = null;
   private _activeJobId: string | null = null;
+  private _outputRoot = 'C:\\Output';
+  private static readonly DRAFT_STORAGE_KEY = 'pose_studio_reservation_draft_v1';
   private _colabConfig: ColabConfig = {
     execution_target: 'local',
     colab_mode: 'cli_ssh',
@@ -500,12 +509,70 @@ class BrowserMockBackend implements BackendApi {
     return out as Partial<JobSettings>;
   }
 
+  private _loadDraft(): ReservationDraft {
+    const empty: ReservationDraft = {
+      version: 1,
+      videos: [],
+      single_dest: '',
+      custom_dest_touched: false,
+      parent_root: '',
+      parent_root_touched: false,
+    };
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return empty;
+      const raw = window.localStorage.getItem(BrowserMockBackend.DRAFT_STORAGE_KEY);
+      if (!raw) return empty;
+      const parsed = JSON.parse(raw);
+      return {
+        version: 1,
+        videos: Array.isArray(parsed?.videos) ? parsed.videos.filter((v: any) => typeof v === 'string' && v.trim()) : [],
+        single_dest: typeof parsed?.single_dest === 'string' ? parsed.single_dest : '',
+        custom_dest_touched: Boolean(parsed?.custom_dest_touched),
+        parent_root: typeof parsed?.parent_root === 'string' ? parsed.parent_root : '',
+        parent_root_touched: Boolean(parsed?.parent_root_touched),
+      };
+    } catch {
+      return empty;
+    }
+  }
+
+  async save_reservation_draft(draft: ReservationDraft): Promise<ReservationDraft> {
+    const normalized: ReservationDraft = {
+      version: 1,
+      videos: Array.isArray(draft?.videos) ? Array.from(new Set(draft.videos.filter((v) => typeof v === 'string' && v.trim()))) : [],
+      single_dest: (draft?.single_dest || '').trim(),
+      custom_dest_touched: Boolean(draft?.custom_dest_touched),
+      parent_root: (draft?.parent_root || '').trim(),
+      parent_root_touched: Boolean(draft?.parent_root_touched),
+    };
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const isEmpty =
+          normalized.videos.length === 0 &&
+          !normalized.custom_dest_touched &&
+          !normalized.parent_root_touched;
+        if (isEmpty) {
+          window.localStorage.removeItem(BrowserMockBackend.DRAFT_STORAGE_KEY);
+        } else {
+          window.localStorage.setItem(BrowserMockBackend.DRAFT_STORAGE_KEY, JSON.stringify(normalized));
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return normalized;
+  }
+
   async get_initial_data(): Promise<InitialDataPayload> {
     return {
-      settings: this._stripJobScopedKeys(this._jobs[0].settings) as JobSettings,
+      settings: {
+        ...(this._stripJobScopedKeys(this._jobs[0].settings) as JobSettings),
+        OUTPUT_ROOT: this._outputRoot,
+      },
       queue: [...this._jobs],
+      reservation_draft: this._loadDraft(),
       system: {
-        output_root: 'C:\\Output',
+        output_root: this._outputRoot,
         is_processing: this._isProcessing,
         current_job_id: this._activeJobId,
         queue_active: this._isProcessing,
@@ -564,13 +631,19 @@ class BrowserMockBackend implements BackendApi {
   async add_reservations(
     videos: string[],
     outputFolder?: string | null,
-    _isMulti?: boolean,
+    isMulti?: boolean,
     settings?: Partial<JobSettings>
   ): Promise<ReservationJob[]> {
     const created: ReservationJob[] = videos.map((v, idx) => {
       const name = v.split('\\').pop() || v.split('/').pop() || `video_${Date.now()}_${idx}.mp4`;
       const stem = name.replace(/\.[^/.]+$/, '');
-      const out = outputFolder ? `${outputFolder}\\${stem}` : `C:\\Output\\${stem}`;
+      const out =
+        !isMulti && videos.length === 1 && outputFolder
+          ? outputFolder
+          : outputFolder
+          ? `${outputFolder}\\${stem}`
+          : `${this._outputRoot}\\${stem}`;
+      const folderName = out.split('\\').pop() || out.split('/').pop() || stem;
       return {
         id: `mock-job-${Date.now()}-${idx}`,
         state: 'pending',
@@ -579,14 +652,14 @@ class BrowserMockBackend implements BackendApi {
         video_path: v,
         video_name: name,
         output_path: out,
-        output_folder: stem,
+        output_folder: folderName,
         thumbnail: '',
         thumbnail_info: '1920×1080 px',
         settings: {
           ...this._jobs[0].settings,
           ...settings,
           INPUT_VIDEO_NAME: name,
-          OUTPUT_FOLDER_NAME: stem,
+          OUTPUT_FOLDER_NAME: folderName,
         },
         summary: {
           pose_engine: settings?.POSE_ENGINE || 'rtmpose',
@@ -602,7 +675,24 @@ class BrowserMockBackend implements BackendApi {
         },
       };
     });
+    if (outputFolder) {
+      if (!isMulti && videos.length === 1) {
+        const idx = Math.max(outputFolder.lastIndexOf('\\'), outputFolder.lastIndexOf('/'));
+        if (idx > 0) {
+          this._outputRoot = outputFolder.slice(0, idx);
+        }
+      } else {
+        this._outputRoot = outputFolder;
+      }
+    }
     this._jobs.push(...created);
+    await this.save_reservation_draft({
+      videos: [],
+      single_dest: '',
+      custom_dest_touched: false,
+      parent_root: '',
+      parent_root_touched: false,
+    });
     this._emitQueueUpdate();
     return created;
   }
@@ -672,9 +762,12 @@ class BrowserMockBackend implements BackendApi {
     return [...this._jobs];
   }
 
-  async save_default_settings(settings: Partial<JobSettings>, _defaultRoot?: string): Promise<JobSettings> {
+  async save_default_settings(settings: Partial<JobSettings>, defaultRoot?: string): Promise<JobSettings> {
     const clean = this._stripJobScopedKeys(settings);
-    this._jobs[0].settings = { ...this._jobs[0].settings, ...clean };
+    if (defaultRoot && defaultRoot.trim()) {
+      this._outputRoot = defaultRoot.trim();
+    }
+    this._jobs[0].settings = { ...this._jobs[0].settings, ...clean, OUTPUT_ROOT: this._outputRoot };
     return this._stripJobScopedKeys(this._jobs[0].settings) as JobSettings;
   }
 
@@ -937,6 +1030,7 @@ class BrowserMockBackend implements BackendApi {
       jobs: [...this._jobs],
       active_job_id: this._activeJobId,
       queue_active: this._isProcessing,
+      output_root: this._outputRoot,
     });
   }
 

@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, RotateCcw, Save } from 'lucide-react';
-import { JobSettings, ReservationJob } from '../../types/models';
+import { JobSettings, ReservationJob, SettingsTabType } from '../../types/models';
 import { useSettingsForm } from './hooks/useSettingsForm';
 import { DefaultIoCard } from './cards/DefaultIoCard';
 import { JobIoCard } from './cards/JobIoCard';
@@ -8,9 +8,23 @@ import { GeneralOutputTab } from './cards/GeneralOutputTab';
 import { TrackingWeightsTab } from './cards/TrackingWeightsTab';
 import { VisualizationTab } from './cards/VisualizationTab';
 
+export interface SettingsDraftState {
+  values?: Record<string, any>;
+  defaultRoot?: string;
+  destination?: string;
+  resetFailed?: boolean;
+  activeTab: SettingsTabType;
+  isDirty: boolean;
+  hasIoPathChanges: boolean;
+}
+
 export interface SettingsViewProps {
   mode: 'default' | 'job';
   job?: ReservationJob;
+  returnTarget?: 'queue' | 'add';
+  draft?: SettingsDraftState | null;
+  onDraftChange?: (next: SettingsDraftState) => void;
+  onDiscardDraft?: () => void;
   defaultSettings: Partial<JobSettings>;
   systemInfo: {
     output_root: string;
@@ -26,8 +40,6 @@ export interface SettingsViewProps {
     destination?: string
   ) => Promise<boolean>;
 }
-
-type TabType = 'general' | 'tracking' | 'visualization';
 
 const JOB_SCOPED_SETTING_KEYS = new Set([
   'INPUT_ROOT',
@@ -57,47 +69,128 @@ function extractEngineParams(source: Record<string, any>): Record<string, any> {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   mode,
   job,
+  returnTarget = 'queue',
+  draft,
+  onDraftChange,
+  onDiscardDraft,
   defaultSettings,
   systemInfo,
   onBack,
   onSaveDefault,
   onSaveJob,
 }) => {
-  const initialData = mode === 'job' && job ? job.settings : defaultSettings;
-  const { values, setFieldValue, resetToDefaults, errors, rtmlibWarning, isDirty, isValid } =
-    useSettingsForm(initialData, mode);
+  const baselineData = mode === 'job' && job ? job.settings : defaultSettings;
+  const resetKey = mode === 'job' && job ? `job:${job.id}` : 'default';
 
-  const [activeTab, setActiveTab] = useState<TabType>('general');
-  const [defaultRoot, setDefaultRoot] = useState<string>(systemInfo.output_root || '');
-  const [destination, setDestination] = useState<string>(job?.output_path || '');
-  const [resetFailed, setResetFailed] = useState<boolean>(true);
+  const {
+    values,
+    setFieldValue,
+    resetToDefaults,
+    discardChanges,
+    errors,
+    rtmlibWarning,
+    isDirty,
+    isValid,
+  } = useSettingsForm(baselineData, mode, resetKey, draft?.values);
+
+  const [activeTab, setActiveTab] = useState<SettingsTabType>(draft?.activeTab || 'general');
+  const [defaultRoot, setDefaultRoot] = useState<string>(
+    draft?.defaultRoot !== undefined ? draft.defaultRoot : systemInfo.output_root || ''
+  );
+  const [defaultRootTouched, setDefaultRootTouched] = useState<boolean>(
+    Boolean(
+      draft?.defaultRoot !== undefined &&
+        draft.defaultRoot.trim() !== (systemInfo.output_root || '').trim()
+    )
+  );
+  const [destination, setDestination] = useState<string>(
+    draft?.destination !== undefined ? draft.destination : job?.output_path || ''
+  );
+  const [resetFailed, setResetFailed] = useState<boolean>(
+    draft?.resetFailed !== undefined ? draft.resetFailed : true
+  );
   const [isSaving, setIsSaving] = useState<boolean>(false);
 
-  React.useEffect(() => {
-    setDefaultRoot(systemInfo.output_root || '');
-  }, [systemInfo.output_root]);
+  const prevResetKeyRef = useRef<string>(resetKey);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
 
-  React.useEffect(() => {
-    setDestination(job?.output_path || '');
-    setResetFailed(true);
-  }, [job]);
+  // Reset local I/O fields only when switching settings target (e.g. Job A -> Job B),
+  // never on background queue/thumbnail refreshes of the same job.
+  useEffect(() => {
+    if (prevResetKeyRef.current !== resetKey) {
+      prevResetKeyRef.current = resetKey;
+      const d = draftRef.current;
+      setActiveTab(d?.activeTab || 'general');
+      const nextDefaultRoot =
+        d?.defaultRoot !== undefined ? d.defaultRoot : systemInfo.output_root || '';
+      setDefaultRoot(nextDefaultRoot);
+      setDefaultRootTouched(
+        Boolean(
+          d?.defaultRoot !== undefined &&
+            d.defaultRoot.trim() !== (systemInfo.output_root || '').trim()
+        )
+      );
+      setDestination(d?.destination !== undefined ? d.destination : job?.output_path || '');
+      setResetFailed(d?.resetFailed !== undefined ? d.resetFailed : true);
+    }
+  }, [resetKey, systemInfo.output_root, job?.output_path]);
+
+  // Keep defaultRoot synced to external updates (e.g. after adding a reservation) unless manually edited
+  useEffect(() => {
+    if (mode === 'default' && !defaultRootTouched) {
+      setDefaultRoot(systemInfo.output_root || '');
+    }
+  }, [mode, systemInfo.output_root, defaultRootTouched]);
 
   const hasIoPathChanges =
     mode === 'default'
       ? defaultRoot.trim() !== (systemInfo.output_root || '').trim()
       : destination.trim() !== (job?.output_path || '').trim();
 
+  const hasUnsavedChanges = isDirty || hasIoPathChanges;
+
+  // Sync draft state upward to App.tsx so edits and active tab survive navigation
+  useEffect(() => {
+    if (!onDraftChangeRef.current) return;
+    onDraftChangeRef.current({
+      values: isDirty ? { ...values } : undefined,
+      defaultRoot: mode === 'default' && hasIoPathChanges ? defaultRoot : undefined,
+      destination: mode === 'job' && hasIoPathChanges ? destination : undefined,
+      resetFailed: mode === 'job' ? resetFailed : undefined,
+      activeTab,
+      isDirty,
+      hasIoPathChanges,
+    });
+  }, [values, defaultRoot, destination, resetFailed, activeTab, isDirty, hasIoPathChanges, mode]);
+
   const canSave =
     isValid &&
     !isSaving &&
-    (isDirty || hasIoPathChanges || (mode === 'job' && job?.state === 'failed' && resetFailed));
+    (hasUnsavedChanges || (mode === 'job' && job?.state === 'failed' && resetFailed));
 
   const handleBack = () => {
-    if (isDirty || hasIoPathChanges) {
-      const confirmDiscard = window.confirm('変更が保存されていません。破棄して戻りますか？');
-      if (!confirmDiscard) return;
-    }
+    // Draft is preserved across navigation; simply return to the previous view
     onBack();
+  };
+
+  const handleDiscard = () => {
+    discardChanges();
+    if (mode === 'default') {
+      setDefaultRoot(systemInfo.output_root || '');
+      setDefaultRootTouched(false);
+    } else {
+      setDestination(job?.output_path || '');
+      setResetFailed(true);
+    }
+    onDiscardDraft?.();
+  };
+
+  const handleChangeDefaultRoot = (path: string) => {
+    setDefaultRoot(path);
+    setDefaultRootTouched(path.trim() !== (systemInfo.output_root || '').trim());
   };
 
   const handleSecondaryAction = () => {
@@ -153,6 +246,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
     setIsSaving(false);
     if (success) {
+      setDefaultRootTouched(false);
+      onDiscardDraft?.();
       onBack();
     }
   };
@@ -177,17 +272,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 個別設定 — {job?.video_name || ''}
               </h2>
             </div>
+          ) : returnTarget === 'add' ? (
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={handleBack}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#71717A] hover:text-[#111111] transition-colors cursor-pointer flex-shrink-0"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" strokeWidth={1.6} />
+                <span>予約を追加</span>
+              </button>
+              <span className="text-xs text-[#A1A1AA]">/</span>
+              <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#111111]">
+                基本設定（全体の初期値）
+              </h2>
+            </div>
           ) : (
             <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#111111]">
               基本設定（全体の初期値）
             </h2>
           )}
 
-          {(isDirty || hasIoPathChanges) && (
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#111111] bg-white border border-black/[0.08] px-2.5 py-0.5 rounded-[6px] flex-shrink-0">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#111111]" />
-              <span>未保存の変更あり</span>
-            </span>
+          {hasUnsavedChanges && (
+            <div className="inline-flex items-center gap-1.5 flex-shrink-0">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#111111] bg-white border border-black/[0.08] px-2.5 py-0.5 rounded-[6px]">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#111111]" />
+                <span>未保存の変更あり</span>
+              </span>
+              <button
+                type="button"
+                onClick={handleDiscard}
+                className="text-[11px] font-medium text-[#71717A] hover:text-[#B91C1C] px-1.5 py-0.5 rounded-[6px] hover:bg-[#FEE2E2]/60 transition-colors cursor-pointer"
+                title="未保存の編集内容を元に戻す"
+              >
+                変更を破棄
+              </button>
+            </div>
           )}
         </div>
 
@@ -268,7 +388,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {mode === 'default' ? (
           <DefaultIoCard
             defaultRoot={defaultRoot}
-            onChangeDefaultRoot={setDefaultRoot}
+            onChangeDefaultRoot={handleChangeDefaultRoot}
           />
         ) : (
           job && (

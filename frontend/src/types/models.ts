@@ -148,9 +148,19 @@ export interface SystemInfo {
   colab?: ColabConfig;
 }
 
+export interface ReservationDraft {
+  version?: number;
+  videos: string[];
+  single_dest: string;
+  custom_dest_touched: boolean;
+  parent_root: string;
+  parent_root_touched: boolean;
+}
+
 export interface InitialDataPayload {
   settings: JobSettings;
   queue: ReservationJob[];
+  reservation_draft?: ReservationDraft;
   system: SystemInfo;
   choices: Record<string, string[]>;
 }
@@ -164,3 +174,5 @@ export interface LogEntry {
 }
 
 export type RightViewType = 'queue' | 'add' | 'basic_settings' | 'job_settings';
+
+export type SettingsTabType = 'general' | 'tracking' | 'visualization';

@@ -55,6 +55,7 @@ class AnalysisWorkerManager:
         self._state_lock = threading.Lock()
         self._is_running = False
         self._stop_requested = threading.Event()
+        self._shutdown_event = threading.Event()
         self._current_job_id: Optional[str] = None
         self._current_process: Optional[subprocess.Popen[str]] = None
         self._current_cancel_file: Optional[Path] = None
@@ -62,8 +63,10 @@ class AnalysisWorkerManager:
         self._tail_buffer: list[str] = []
         self._queue_thread: Optional[threading.Thread] = None
 
-        # Colab remote + parallel local MP4 render controls
-        self._local_rendering_ids: set[str] = set()
+        # Colab remote + independent background local MP4 render controls
+        self._local_rendering_ids: list[str] = []
+        self._local_render_executor: Optional[ThreadPoolExecutor] = None
+        self._local_render_futures: dict[str, Future[int]] = {}
         self._active_remote_job_id: Optional[str] = None
         self._active_colab_client: Optional[Any] = None
 
@@ -71,6 +74,11 @@ class AnalysisWorkerManager:
     def local_rendering_job_ids(self) -> set[str]:
         with self._state_lock:
             return set(self._local_rendering_ids)
+
+    @property
+    def has_local_rendering(self) -> bool:
+        with self._state_lock:
+            return bool(self._local_rendering_ids)
 
     def set_window_provider(self, provider: Callable[[], Any]) -> None:
         """Sets the provider callable returning the active pywebview.Window."""
@@ -195,10 +203,14 @@ class AnalysisWorkerManager:
 
     def shutdown(self, timeout_sec: float = 3.0) -> None:
         """Terminates any running subprocess and cleans up background threads on app exit."""
+        self._shutdown_event.set()
         self.cancel_current_job()
         with self._state_lock:
             proc = self._current_process
             thread = self._queue_thread
+            render_executor = self._local_render_executor
+            self._local_render_executor = None
+            render_futures = list(self._local_render_futures.values())
 
         if proc is not None and proc.poll() is None:
             try:
@@ -224,13 +236,34 @@ class AnalysisWorkerManager:
         if thread is not None and thread.is_alive() and threading.current_thread() != thread:
             thread.join(timeout=timeout_sec)
 
+        if render_executor is not None:
+            try:
+                render_executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            deadline = time.monotonic() + max(0.2, timeout_sec)
+            for fut in render_futures:
+                rem = max(0.0, deadline - time.monotonic())
+                try:
+                    fut.result(timeout=rem)
+                except Exception:
+                    pass
+
         # Fallback revert ONLY if worker loop has already exited cleanly
         if thread is None or not thread.is_alive():
             with self._state_lock:
                 job_id = self._current_job_id
+                remaining_render_ids = list(self._local_rendering_ids)
+                self._local_rendering_ids.clear()
+                self._local_render_futures.clear()
             if job_id:
                 try:
                     self.reservations.revert_job_pending(job_id, prioritize=True)
+                except Exception:
+                    pass
+            for rid in remaining_render_ids:
+                try:
+                    self.reservations.revert_job_pending(rid, prioritize=True)
                 except Exception:
                     pass
 
@@ -281,22 +314,70 @@ class AnalysisWorkerManager:
             else:
                 self._push_log("", "すべての待機予約の解析が終了しました。\n")
 
+    def _submit_local_render(self, job: Reservation, log_path: Path) -> Optional[Future[int]]:
+        """Queues a post-inference local MP4 render task independent of queue stop requests."""
+        with self._state_lock:
+            if self._shutdown_event.is_set():
+                return None
+            if self._local_render_executor is None:
+                self._local_render_executor = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="LocalRender",
+                )
+            if job.id not in self._local_rendering_ids:
+                self._local_rendering_ids.append(job.id)
+            fut = self._local_render_executor.submit(self._run_local_render_task, job, log_path)
+            self._local_render_futures[job.id] = fut
+
+        self._push_log(
+            job.id,
+            f"--- ローカルで3本のMP4書き出しを開始（裏で並列実行）: {job.video.name} ---\n",
+        )
+        self._push_queue_update()
+        return fut
+
+    def _finalize_local_render_state(
+        self,
+        job: Reservation,
+        exit_code: int,
+        *,
+        error_override: Optional[str] = None,
+    ) -> None:
+        """Finalizes a background local MP4 render independently of Colab inference stop state."""
+        if exit_code == 0:
+            self.reservations.mark_job_done(job.id)
+            self._push_log(job.id, f"--- ローカル動画書き出し完了: {job.video.name} ---\n")
+        elif self._shutdown_event.is_set():
+            self.reservations.revert_job_pending(job.id, prioritize=True)
+            self._push_log(job.id, f"--- 終了中断: {job.video.name} を予約リストの先頭へ戻しました ---\n")
+        else:
+            err_msg = error_override or f"ローカル動画書き出しエラー (終了コード: {exit_code})"
+            self.reservations.mark_job_failed(job.id, err_msg)
+            self._push_log(job.id, f"--- ローカル動画書き出し失敗 ({job.video.name}): {err_msg} ---\n")
+
+        self._push_queue_update()
+
     def _run_local_render_task(self, job: Reservation, log_path: Path) -> int:
-        """Render the 3 MP4s locally from raw video + Colab-downloaded NPZ/CSV data."""
+        """Render the 3 MP4s locally from raw video + Colab-downloaded NPZ/CSV data.
+
+        This task intentionally ignores `_stop_requested` (user's 'Cancel Analysis' button)
+        so already-completed Colab skeleton inference results always finish exporting MP4s.
+        Only `_shutdown_event` (application exit) cancels an in-flight render.
+        """
         exit_code = 0
         err_msg: str | None = None
         try:
-            if self._stop_requested.is_set():
+            if self._shutdown_event.is_set():
                 exit_code = -1
             else:
                 gui.render_videos_from_data(
                     job.video,
                     job.output,
                     job.settings,
-                    cancel_check=lambda: self._stop_requested.is_set(),
+                    cancel_check=lambda: self._shutdown_event.is_set(),
                 )
         except Exception as exc:
-            if isinstance(exc, gui.AnalysisCancelledError) or self._stop_requested.is_set():
+            if isinstance(exc, gui.AnalysisCancelledError) or self._shutdown_event.is_set():
                 exit_code = -1
             else:
                 logger.exception("Local MP4 render error for job %s: %s", job.id, exc)
@@ -304,15 +385,14 @@ class AnalysisWorkerManager:
                 err_msg = f"ローカル動画書き出しエラー: {exc}"
         finally:
             with self._state_lock:
-                self._local_rendering_ids.discard(job.id)
-                is_current = self._current_job_id == job.id
+                if job.id in self._local_rendering_ids:
+                    self._local_rendering_ids.remove(job.id)
+                self._local_render_futures.pop(job.id, None)
 
-        self._finalize_job_state(
+        self._finalize_local_render_state(
             job,
             exit_code,
             error_override=err_msg,
-            emit_progress=is_current,
-            emit_finished=is_current,
         )
         return exit_code
 
@@ -357,10 +437,8 @@ class AnalysisWorkerManager:
         log_dir = self.base_dir / ".analysis_jobs" / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
 
-        local_render_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LocalRender")
         prefetch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ColabPrefetch")
         prefetch_futures: dict[str, Future[tuple[str, bool]]] = {}
-        render_futures: list[tuple[Reservation, Future[int]]] = []
 
         MAX_PREFETCH_AHEAD = 5
 
@@ -499,22 +577,16 @@ class AnalysisWorkerManager:
                             cancel_event=self._stop_requested,
                         )
 
-                    if code == 0 and not self._stop_requested.is_set():
+                    if code == 0 and not self._shutdown_event.is_set():
                         self._push_log(job.id, f"--- Colab 推論完了。ZIP 結果を取得しています: {job.video.name} ---\n")
                         client.download_and_extract_result(
                             remote_job_id,
                             job.output,
-                            cancel_event=self._stop_requested,
+                            cancel_event=self._shutdown_event,
                         )
-                        with self._state_lock:
-                            self._local_rendering_ids.add(job.id)
-                        self._push_log(
-                            job.id,
-                            f"--- ローカルで3本のMP4書き出しを開始（裏で並列実行）: {job.video.name} ---\n",
-                        )
-                        self._push_queue_update()
-                        fut = local_render_executor.submit(self._run_local_render_task, job, log_path)
-                        render_futures.append((job, fut))
+                        self._submit_local_render(job, log_path)
+                        if self._stop_requested.is_set():
+                            break
                         continue
                 except ColabCancelledError:
                     cancelled_midway = True
@@ -549,14 +621,8 @@ class AnalysisWorkerManager:
                     pass
             prefetch_executor.shutdown(wait=True, cancel_futures=True)
 
-            # Wait for all queued background local MP4 renders to finish (or revert on stop)
-            for _rendered_job, r_fut in render_futures:
-                try:
-                    r_fut.result()
-                except Exception as exc:
-                    logger.debug("Local render future error during cleanup: %s", exc)
-            local_render_executor.shutdown(wait=True)
-
+            # Background local MP4 renders stay alive independently so finished Colab
+            # inferences always complete exporting even when the user stops the queue.
             with self._state_lock:
                 self._is_running = False
                 was_stopped = self._stop_requested.is_set()
@@ -564,15 +630,27 @@ class AnalysisWorkerManager:
                 self._current_job_id = None
                 self._active_remote_job_id = None
                 self._active_colab_client = None
-                self._local_rendering_ids.clear()
+                remaining_renders = len(self._local_rendering_ids)
 
             self._notify_colab_activity()
             self._push_queue_status(False, None)
             self._push_queue_update()
             if was_stopped:
-                self._push_log("", "解析を中断しました。「解析開始」で先頭の動画から再開できます。\n")
+                if remaining_renders > 0:
+                    self._push_log(
+                        "",
+                        f"解析を中断しました（推論完了済みの動画書き出し {remaining_renders} 件は裏で続行します）。「解析開始」で先頭の動画から再開できます。\n",
+                    )
+                else:
+                    self._push_log("", "解析を中断しました。「解析開始」で先頭の動画から再開できます。\n")
             else:
-                self._push_log("", "すべての待機予約の解析・ローカル動画書き出しが終了しました。\n")
+                if remaining_renders > 0:
+                    self._push_log(
+                        "",
+                        f"すべての待機予約の Colab 推論が終了しました（残り {remaining_renders} 件のローカル動画書き出しを裏で続行中）。\n",
+                    )
+                else:
+                    self._push_log("", "すべての待機予約の解析・ローカル動画書き出しが終了しました。\n")
 
     def _shutdown_persistent_worker(self, timeout_sec: float = 3.0) -> None:
         with self._state_lock:
@@ -993,6 +1071,7 @@ class AnalysisWorkerManager:
             "jobs": jobs_payload,
             "active_job_id": active_job_id,
             "queue_active": queue_active,
+            "output_root": str(self.reservations.output_root),
         }
         escaped_payload = json.dumps(payload, ensure_ascii=False)
         escaped_jobs = json.dumps(jobs_payload, ensure_ascii=False)

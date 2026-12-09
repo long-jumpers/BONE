@@ -1,12 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { FileVideo, FolderOpen, Plus, X } from 'lucide-react';
+import { AlertCircle, FileVideo, FolderOpen, Plus, X } from 'lucide-react';
 import { JobSettings } from '../../types/models';
 import { getBackendApi } from '../../api/pywebview';
 
+export interface AddReservationDraft {
+  videos: string[];
+  singleDest: string;
+  customDestTouched: boolean;
+  parentRoot: string;
+  parentRootTouched: boolean;
+}
+
 export interface AddReservationViewProps {
-  initialVideos?: string[];
+  draft: AddReservationDraft;
+  onChangeDraft: (
+    updater: AddReservationDraft | ((prev: AddReservationDraft) => AddReservationDraft)
+  ) => void;
   defaultOutputRoot: string;
   defaultSettings: Partial<JobSettings>;
+  hasUnsavedBasicSettings?: boolean;
   onCancel: () => void;
   onSubmit: (
     videos: string[],
@@ -16,81 +28,72 @@ export interface AddReservationViewProps {
   onOpenBasicSettings: () => void;
 }
 
-const joinOutputPath = (baseRoot: string, leaf: string): string => {
+export const joinOutputPath = (baseRoot: string, leaf: string): string => {
   const cleanRoot = (baseRoot || '').replace(/[\\/]+$/, '');
   if (!cleanRoot) return leaf;
   const sep = cleanRoot.includes('/') && !cleanRoot.includes('\\') ? '/' : '\\';
   return `${cleanRoot}${sep}${leaf}`;
 };
 
+const getVideoStem = (videoPath: string): string => {
+  const name = videoPath.split('\\').pop() || videoPath.split('/').pop() || '';
+  return name.replace(/\.[^/.]+$/, '');
+};
+
 export const AddReservationView: React.FC<AddReservationViewProps> = ({
-  initialVideos = [],
+  draft,
+  onChangeDraft,
   defaultOutputRoot,
   defaultSettings,
+  hasUnsavedBasicSettings = false,
   onCancel,
   onSubmit,
   onOpenBasicSettings,
 }) => {
-  const [videos, setVideos] = useState<string[]>(initialVideos);
-  const [singleDest, setSingleDest] = useState<string>('');
-  const [parentRoot, setParentRoot] = useState<string>(defaultOutputRoot);
-  const [parentRootTouched, setParentRootTouched] = useState<boolean>(false);
   const [previewNames, setPreviewNames] = useState<Record<string, string>>({});
-  const [customDestTouched, setCustomDestTouched] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
+  const { videos, singleDest, customDestTouched, parentRoot, parentRootTouched } = draft;
   const isMulti = videos.length > 1;
 
-  // Keep default output root synced until edited
-  useEffect(() => {
-    if (!parentRootTouched) {
-      setParentRoot(defaultOutputRoot);
-    }
-  }, [defaultOutputRoot, parentRootTouched]);
+  // Derived output paths: follow saved defaultOutputRoot automatically until manually edited
+  const effectiveParentRoot = parentRootTouched
+    ? parentRoot
+    : defaultOutputRoot || parentRoot;
 
-  // Merge newly dropped initialVideos when already inside AddReservationView
-  useEffect(() => {
-    if (initialVideos && initialVideos.length > 0) {
-      setVideos((prev) => Array.from(new Set([...prev, ...initialVideos])));
-    }
-  }, [initialVideos]);
+  const effectiveSingleDest = customDestTouched
+    ? singleDest
+    : videos.length === 1
+    ? joinOutputPath(effectiveParentRoot, getVideoStem(videos[0]))
+    : '';
 
-  // Auto-sync singleDest when 1 video is present, or clear when empty
+  // Fetch output preview names when effectiveSingleDest changes, or clear when invalid
   useEffect(() => {
-    if (videos.length === 0) {
-      if (!customDestTouched) {
-        setSingleDest('');
-      }
-      return;
-    }
-    if (videos.length === 1 && !customDestTouched) {
-      const v = videos[0];
-      const name = v.split('\\').pop() || v.split('/').pop() || '';
-      const stem = name.replace(/\.[^/.]+$/, '');
-      setSingleDest(joinOutputPath(parentRoot, stem));
-    }
-  }, [videos, parentRoot, customDestTouched]);
-
-  // Fetch output preview names when singleDest changes, or clear when invalid
-  useEffect(() => {
-    if (!isMulti && singleDest) {
+    let cancelled = false;
+    if (!isMulti && effectiveSingleDest) {
       const api = getBackendApi();
       if (api && api.get_output_preview_names) {
-        api.get_output_preview_names(singleDest).then((names) => {
-          if (names) setPreviewNames(names);
+        api.get_output_preview_names(effectiveSingleDest).then((names) => {
+          if (!cancelled && names) setPreviewNames(names);
         });
       }
     } else {
       setPreviewNames({});
     }
-  }, [singleDest, isMulti]);
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveSingleDest, isMulti]);
 
   const handleSelectVideos = async () => {
     const api = getBackendApi();
     try {
       const selected = await api.select_video_files();
       if (selected && selected.length > 0) {
-        setVideos((prev) => Array.from(new Set([...prev, ...selected])));
+        onChangeDraft((prev) => ({
+          ...prev,
+          videos: Array.from(new Set([...prev.videos, ...selected])),
+        }));
       }
     } catch (err) {
       console.error('Error selecting video files:', err);
@@ -98,23 +101,23 @@ export const AddReservationView: React.FC<AddReservationViewProps> = ({
   };
 
   const handleClearVideos = () => {
-    setVideos([]);
-    setSingleDest('');
+    onChangeDraft((prev) => ({
+      ...prev,
+      videos: [],
+      singleDest: '',
+      customDestTouched: false,
+    }));
     setPreviewNames({});
-    setCustomDestTouched(false);
   };
 
   const handleRemoveVideo = (index: number) => {
-    setVideos((prev) => {
-      const next = prev.filter((_, idx) => idx !== index);
-      if (next.length <= 1) {
-        setCustomDestTouched(false);
-        if (next.length === 0) {
-          setSingleDest('');
-          setPreviewNames({});
-        }
-      }
-      return next;
+    onChangeDraft((prev) => {
+      const nextVideos = prev.videos.filter((_, idx) => idx !== index);
+      // Preserve customDestTouched & singleDest even when transitioning from 2 -> 1 videos
+      return {
+        ...prev,
+        videos: nextVideos,
+      };
     });
   };
 
@@ -126,11 +129,17 @@ export const AddReservationView: React.FC<AddReservationViewProps> = ({
       );
       if (dir) {
         if (isMulti) {
-          setParentRoot(dir);
-          setParentRootTouched(true);
+          onChangeDraft((prev) => ({
+            ...prev,
+            parentRoot: dir,
+            parentRootTouched: true,
+          }));
         } else {
-          setSingleDest(dir);
-          setCustomDestTouched(true);
+          onChangeDraft((prev) => ({
+            ...prev,
+            singleDest: dir,
+            customDestTouched: true,
+          }));
         }
       }
     } catch (err) {
@@ -141,7 +150,7 @@ export const AddReservationView: React.FC<AddReservationViewProps> = ({
   const handleSubmit = async () => {
     if (videos.length === 0 || isSubmitting) return;
     setIsSubmitting(true);
-    const targetFolder = isMulti ? parentRoot : singleDest;
+    const targetFolder = isMulti ? effectiveParentRoot : effectiveSingleDest;
     const success = await onSubmit(videos, targetFolder, isMulti);
     setIsSubmitting(false);
     if (!success) {
@@ -165,7 +174,10 @@ export const AddReservationView: React.FC<AddReservationViewProps> = ({
       }
     }
     if (paths.length > 0) {
-      setVideos((prev) => Array.from(new Set([...prev, ...paths])));
+      onChangeDraft((prev) => ({
+        ...prev,
+        videos: Array.from(new Set([...prev.videos, ...paths])),
+      }));
     }
   };
 
@@ -246,7 +258,7 @@ export const AddReservationView: React.FC<AddReservationViewProps> = ({
                     const parentDir = vid.substring(0, vid.length - filename.length);
                     return (
                       <div
-                        key={idx}
+                        key={vid}
                         className="flex items-center justify-between bg-white border border-black/[0.06] rounded-[6px] px-3 py-2 text-xs"
                       >
                         <div className="flex items-center gap-2 min-w-0 pr-2">
@@ -281,7 +293,15 @@ export const AddReservationView: React.FC<AddReservationViewProps> = ({
           {/* Card 3: 適用される初期設定 */}
           <section className="bg-white rounded-[14px] p-5 flex-shrink-0 flex items-center justify-between gap-4">
             <div className="min-w-0">
-              <div className="text-xs font-semibold text-[#111111]">適用される初期設定</div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-[#111111]">適用される初期設定</span>
+                {hasUnsavedBasicSettings && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-[#FEF3C7] text-[#92400E] text-[10px] font-semibold">
+                    <AlertCircle className="w-3 h-3" strokeWidth={1.8} />
+                    <span>基本設定に未保存の変更あり</span>
+                  </span>
+                )}
+              </div>
               <div className="text-xs font-mono text-[#52525B] truncate mt-1">
                 姿勢推定:{' '}
                 {(defaultSettings.POSE_ENGINE || 'rtmpose') === 'vitpose'
@@ -291,13 +311,19 @@ export const AddReservationView: React.FC<AddReservationViewProps> = ({
                 {defaultSettings.DEVICE || 'auto'}
               </div>
               <div className="text-[11px] text-[#71717A] mt-1">
-                登録後でも予約リスト各行の歯車アイコンから動画ごとに設定を変更できます。
+                {hasUnsavedBasicSettings
+                  ? '「基本設定を確認」から保存すると、変更した設定が新規予約に反映されます。'
+                  : '登録後でも予約リスト各行の歯車アイコンから動画ごとに設定を変更できます。'}
               </div>
             </div>
             <button
               type="button"
               onClick={onOpenBasicSettings}
-              className="h-8 px-3 rounded-[6px] bg-[#F4F5F6] hover:bg-[#E3E5E8] text-[#111111] text-xs font-medium transition-colors cursor-pointer flex-shrink-0"
+              className={`h-8 px-3 rounded-[6px] text-xs font-medium transition-colors cursor-pointer flex-shrink-0 ${
+                hasUnsavedBasicSettings
+                  ? 'bg-[#111111] hover:bg-[#27272A] text-white'
+                  : 'bg-[#F4F5F6] hover:bg-[#E3E5E8] text-[#111111]'
+              }`}
             >
               基本設定を確認
             </button>
@@ -325,10 +351,14 @@ export const AddReservationView: React.FC<AddReservationViewProps> = ({
                     <div className="flex gap-2">
                       <input
                         type="text"
-                        value={singleDest}
+                        value={effectiveSingleDest}
                         onChange={(e) => {
-                          setSingleDest(e.target.value);
-                          setCustomDestTouched(true);
+                          const val = e.target.value;
+                          onChangeDraft((prev) => ({
+                            ...prev,
+                            singleDest: val,
+                            customDestTouched: true,
+                          }));
                         }}
                         placeholder="C:\...\出力先フォルダー"
                         className="flex-1 min-w-0 h-9 px-3 text-xs font-mono rounded-[6px] bg-[#F4F5F6] border border-black/[0.08] text-[#111111] placeholder:text-[#A1A1AA] focus:bg-white focus:border-[#111111] focus:outline-none select-text"
@@ -369,10 +399,14 @@ export const AddReservationView: React.FC<AddReservationViewProps> = ({
                     <div className="flex gap-2">
                       <input
                         type="text"
-                        value={parentRoot}
+                        value={effectiveParentRoot}
                         onChange={(e) => {
-                          setParentRoot(e.target.value);
-                          setParentRootTouched(true);
+                          const val = e.target.value;
+                          onChangeDraft((prev) => ({
+                            ...prev,
+                            parentRoot: val,
+                            parentRootTouched: true,
+                          }));
                         }}
                         placeholder="出力親フォルダーのパス"
                         className="flex-1 min-w-0 h-9 px-3 text-xs font-mono rounded-[6px] bg-[#F4F5F6] border border-black/[0.08] text-[#111111] placeholder:text-[#A1A1AA] focus:bg-white focus:border-[#111111] focus:outline-none select-text"
@@ -395,10 +429,10 @@ export const AddReservationView: React.FC<AddReservationViewProps> = ({
                     <div className="space-y-1.5 font-mono text-[11px] text-[#52525B]">
                       {videos.slice(0, 5).map((v, i) => {
                         const name = v.split('\\').pop() || v.split('/').pop() || '';
-                        const stem = name.replace(/\.[^/.]+$/, '');
+                        const stem = getVideoStem(v);
                         return (
-                          <div key={i} className="truncate" title={joinOutputPath(parentRoot, stem)}>
-                            <span className="text-[#71717A]">{name}</span> → {joinOutputPath(parentRoot, stem)}
+                          <div key={i} className="truncate" title={joinOutputPath(effectiveParentRoot, stem)}>
+                            <span className="text-[#71717A]">{name}</span> → {joinOutputPath(effectiveParentRoot, stem)}
                           </div>
                         );
                       })}
@@ -420,6 +454,7 @@ export const AddReservationView: React.FC<AddReservationViewProps> = ({
               type="button"
               onClick={onCancel}
               disabled={isSubmitting}
+              title="入力中の内容を破棄してダッシュボードへ戻る"
               className="h-9 px-4 rounded-[6px] text-xs font-medium text-[#52525B] hover:text-[#111111] hover:bg-black/[0.05] transition-colors cursor-pointer"
             >
               キャンセル

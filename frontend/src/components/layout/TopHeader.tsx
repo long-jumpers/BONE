@@ -9,6 +9,8 @@ export interface TopHeaderProps {
   hasPendingJobs: boolean;
   executionTarget: ExecutionTarget;
   colabConfig: ColabConfig;
+  addDraftCount?: number;
+  hasUnsavedBasicSettings?: boolean;
   onNavigateQueue: () => void;
   onNavigateAdd: () => void;
   onNavigateBasicSettings: () => void;
@@ -26,6 +28,8 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   hasPendingJobs,
   executionTarget,
   colabConfig,
+  addDraftCount = 0,
+  hasUnsavedBasicSettings = false,
   onNavigateQueue,
   onNavigateAdd,
   onNavigateBasicSettings,
@@ -48,6 +52,9 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
     id: string;
     label: string;
     active: boolean;
+    badgeCount?: number;
+    hasDot?: boolean;
+    title?: string;
     onClick: () => void;
   }> = [
     {
@@ -60,12 +67,16 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
       id: 'add',
       label: '予約を追加',
       active: activeView === 'add',
+      badgeCount: addDraftCount > 0 ? addDraftCount : undefined,
+      title: addDraftCount > 0 ? `${addDraftCount}件の動画を入力中` : undefined,
       onClick: onNavigateAdd,
     },
     {
       id: 'basic_settings',
       label: '基本設定',
       active: activeView === 'basic_settings' || activeView === 'job_settings',
+      hasDot: hasUnsavedBasicSettings,
+      title: hasUnsavedBasicSettings ? '基本設定に未保存の変更があります' : undefined,
       onClick: onNavigateBasicSettings,
     },
   ];
@@ -142,14 +153,34 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           <button
             key={item.id}
             type="button"
+            title={item.title}
             onClick={item.onClick}
-            className={`h-8 px-4 rounded-full text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+            className={`h-8 px-4 rounded-full text-xs font-medium transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 ${
               item.active
                 ? 'bg-[#111111] text-white'
                 : 'bg-[#E3E5E8] text-[#52525B] hover:text-[#111111] hover:bg-[#D9DCE0]'
             }`}
           >
-            {item.label}
+            <span>{item.label}</span>
+            {item.badgeCount !== undefined && (
+              <span
+                className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold leading-none tabular-nums ${
+                  item.active
+                    ? 'bg-white/20 text-white'
+                    : 'bg-[#111111] text-white'
+                }`}
+              >
+                {item.badgeCount}
+              </span>
+            )}
+            {item.hasDot && (
+              <span
+                className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+                  item.active ? 'bg-[#F59E0B]' : 'bg-[#D97706]'
+                }`}
+                aria-label="未保存の変更あり"
+              />
+            )}
           </button>
         ))}
       </nav>

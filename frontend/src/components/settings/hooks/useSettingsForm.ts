@@ -1,38 +1,107 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { getBackendApi } from '../../../api/pywebview';
 
 export interface UseSettingsFormReturn {
   values: Record<string, any>;
   setFieldValue: (key: string, value: any) => void;
   resetToDefaults: (defaults: Record<string, any>) => void;
+  discardChanges: () => void;
   errors: Record<string, string>;
   rtmlibWarning: string | null;
   isDirty: boolean;
   isValid: boolean;
 }
 
+const validateField = (key: string, val: any): string | null => {
+  if (key === 'YOLO_IMAGE_SIZE' && (val < 320 || val > 2560)) {
+    return '解像度は 320 〜 2560 の範囲で指定してください。';
+  }
+  if ((key === 'YOLO_CONFIDENCE' || key === 'YOLO_IOU') && (val < 0.01 || val > 1.0)) {
+    return '0.01 〜 1.00 の範囲で指定してください。';
+  }
+  if (key === 'CAPTURE_FPS') {
+    if (val !== null && val !== undefined && val !== '') {
+      if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) {
+        return '撮影フレームレートは 0 より大きい数値で指定してください。';
+      }
+    }
+  }
+  if (
+    (key === 'YOLO_BATCH_SIZE' || key === 'RTMPOSE_BATCH_SIZE') &&
+    (!Number.isInteger(val) || val < 1 || val > 512)
+  ) {
+    return 'バッチサイズは 1 〜 512 の整数で指定してください。';
+  }
+  if (
+    key === 'VITPOSE_BATCH_SIZE' &&
+    (!Number.isInteger(val) || val < 1 || val > 64)
+  ) {
+    return 'ViTPose++ のバッチサイズは 1 〜 64 の整数で指定してください。';
+  }
+  if (key === 'YOLO_CLASSES') {
+    if (
+      !Array.isArray(val) ||
+      val.length === 0 ||
+      val.some((n) => !Number.isInteger(n) || n < 0)
+    ) {
+      return '検出対象クラスIDは0以上の整数を1つ以上入力してください。';
+    }
+  }
+  return null;
+};
+
+const validateAllFields = (vals: Record<string, any>): Record<string, string> => {
+  const nextErrors: Record<string, string> = {};
+  for (const [k, v] of Object.entries(vals || {})) {
+    const err = validateField(k, v);
+    if (err) {
+      nextErrors[k] = err;
+    }
+  }
+  return nextErrors;
+};
+
 export function useSettingsForm(
-  initialSettings: Record<string, any>,
-  _mode: 'default' | 'job'
+  baselineSettings: Record<string, any>,
+  _mode: 'default' | 'job',
+  resetKey: string,
+  draftValues?: Record<string, any> | null
 ): UseSettingsFormReturn {
-  const [values, setValues] = useState<Record<string, any>>({ ...initialSettings });
-  const [initialSnapshot, setInitialSnapshot] = useState<Record<string, any>>({ ...initialSettings });
-  const [errors, setErrors] = useState<Record<string, string>>({});
+  const initialMerged = draftValues
+    ? { ...baselineSettings, ...draftValues }
+    : { ...baselineSettings };
+
+  const [values, setValues] = useState<Record<string, any>>(initialMerged);
+  const [errors, setErrors] = useState<Record<string, string>>(() =>
+    validateAllFields(initialMerged)
+  );
   const [rtmlibWarning, setRtmlibWarning] = useState<string | null>(null);
 
-  // Sync snapshot if initialSettings ID/reference resets
-  useEffect(() => {
-    setValues({ ...initialSettings });
-    setInitialSnapshot({ ...initialSettings });
-    setErrors({});
-    setRtmlibWarning(null);
-  }, [initialSettings]);
+  const prevResetKeyRef = useRef<string>(resetKey);
+  const baselineRef = useRef<Record<string, any>>(baselineSettings);
+  baselineRef.current = baselineSettings;
+  const draftValuesRef = useRef<Record<string, any> | null | undefined>(draftValues);
+  draftValuesRef.current = draftValues;
 
-  // Dirty detection
+  // Only reset form state when switching target (e.g. default <-> job or job A <-> job B),
+  // never when baselineSettings object reference changes from background queue/thumbnail updates.
+  useEffect(() => {
+    if (prevResetKeyRef.current !== resetKey) {
+      prevResetKeyRef.current = resetKey;
+      const merged = draftValuesRef.current
+        ? { ...baselineRef.current, ...draftValuesRef.current }
+        : { ...baselineRef.current };
+      setValues(merged);
+      setErrors(validateAllFields(merged));
+      setRtmlibWarning(null);
+    }
+  }, [resetKey]);
+
+  // Dirty detection against current saved baselineSettings
   const isDirty = useMemo(() => {
     return Object.keys(values).some((k) => {
       const v1 = values[k];
-      const v2 = initialSnapshot[k];
+      const v2 = baselineSettings[k];
       if (Array.isArray(v1) && Array.isArray(v2)) {
         return JSON.stringify(v1) !== JSON.stringify(v2);
       }
@@ -41,46 +110,7 @@ export function useSettingsForm(
       }
       return v1 !== v2;
     });
-  }, [values, initialSnapshot]);
-
-  // Live validation
-  const validateField = (key: string, val: any): string | null => {
-    if (key === 'YOLO_IMAGE_SIZE' && (val < 320 || val > 2560)) {
-      return '解像度は 320 〜 2560 の範囲で指定してください。';
-    }
-    if ((key === 'YOLO_CONFIDENCE' || key === 'YOLO_IOU') && (val < 0.01 || val > 1.0)) {
-      return '0.01 〜 1.00 の範囲で指定してください。';
-    }
-    if (key === 'CAPTURE_FPS') {
-      if (val !== null && val !== undefined && val !== '') {
-        if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) {
-          return '撮影フレームレートは 0 より大きい数値で指定してください。';
-        }
-      }
-    }
-    if (
-      (key === 'YOLO_BATCH_SIZE' || key === 'RTMPOSE_BATCH_SIZE') &&
-      (!Number.isInteger(val) || val < 1 || val > 512)
-    ) {
-      return 'バッチサイズは 1 〜 512 の整数で指定してください。';
-    }
-    if (
-      key === 'VITPOSE_BATCH_SIZE' &&
-      (!Number.isInteger(val) || val < 1 || val > 64)
-    ) {
-      return 'ViTPose++ のバッチサイズは 1 〜 64 の整数で指定してください。';
-    }
-    if (key === 'YOLO_CLASSES') {
-      if (
-        !Array.isArray(val) ||
-        val.length === 0 ||
-        val.some((n) => !Number.isInteger(n) || n < 0)
-      ) {
-        return '検出対象クラスIDは0以上の整数を1つ以上入力してください。';
-      }
-    }
-    return null;
-  };
+  }, [values, baselineSettings]);
 
   // Debounced pose engine compatibility check
   useEffect(() => {
@@ -120,7 +150,9 @@ export function useSettingsForm(
 
       // Local pre-check matrix:
       if (['t', 's', 'm'].includes(poseModel) && inputSize === '384x288') {
-        setRtmlibWarning(`RTMPose-${poseModel.toUpperCase()} は 384x288 に対応していません。使用可能: 256x192`);
+        setRtmlibWarning(
+          `RTMPose-${poseModel.toUpperCase()} は 384x288 に対応していません。使用可能: 256x192`
+        );
         return;
       }
       if (poseModel === 'x' && inputSize === '256x192') {
@@ -161,8 +193,18 @@ export function useSettingsForm(
   };
 
   const resetToDefaults = (defaults: Record<string, any>) => {
-    setValues((prev) => ({ ...prev, ...defaults }));
-    setErrors({});
+    setValues((prev) => {
+      const next = { ...prev, ...defaults };
+      setErrors(validateAllFields(next));
+      return next;
+    });
+    setRtmlibWarning(null);
+  };
+
+  const discardChanges = () => {
+    const clean = { ...baselineRef.current };
+    setValues(clean);
+    setErrors(validateAllFields(clean));
     setRtmlibWarning(null);
   };
 
@@ -173,6 +215,7 @@ export function useSettingsForm(
     values,
     setFieldValue,
     resetToDefaults,
+    discardChanges,
     errors,
     rtmlibWarning,
     isDirty,

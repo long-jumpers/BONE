@@ -32,16 +32,13 @@ export const QueueJobCard: React.FC<QueueJobCardProps> = ({
   index,
 }) => {
   const isFailed = job.state === 'failed';
-  const isLocalRendering = Boolean(job.local_rendering);
-  const draggable = canReorder && !isLocalRendering;
+  const draggable = canReorder;
 
   let rowStyle = 'bg-white hover:bg-[#F4F5F6]';
   if (isSelected) {
     rowStyle = 'bg-[#F4F5F6] ring-1 ring-inset ring-[#111111]';
   } else if (isFailed) {
     rowStyle = 'bg-[#FEE2E2]/35 hover:bg-[#FEE2E2]/55';
-  } else if (isLocalRendering) {
-    rowStyle = 'bg-[#DCFCE7]/35';
   }
 
   const yoloShort = (job.summary.yolo_model || 'yolo11m.pt').replace(/^yolo11|\.pt$/g, '');
@@ -68,9 +65,7 @@ export const QueueJobCard: React.FC<QueueJobCardProps> = ({
       }}
       onDragEnd={() => onDragEnd?.()}
       onClick={(e) => onSelect(e, job.id)}
-      className={`grid grid-cols-[36px_76px_minmax(0,1fr)_140px_72px_64px] items-center gap-2.5 px-2.5 py-2 rounded-[6px] transition-colors select-none mb-1 ${
-        isLocalRendering ? 'cursor-default' : 'cursor-pointer'
-      } ${rowStyle}`}
+      className={`grid grid-cols-[36px_76px_minmax(0,1fr)_140px_72px_64px] items-center gap-2.5 px-2.5 py-2 rounded-[6px] transition-colors select-none mb-1 cursor-pointer ${rowStyle}`}
     >
       {/* Column 0: Drag Handle + Order Number */}
       <div className="flex items-center gap-1 min-w-0">
@@ -123,10 +118,6 @@ export const QueueJobCard: React.FC<QueueJobCardProps> = ({
           >
             失敗: {job.error || '解析エラーが発生しました'}
           </div>
-        ) : isLocalRendering ? (
-          <div className="text-[11px] text-[#15803D] truncate mt-0.5">
-            MP4 動画をローカル書き出し中...
-          </div>
         ) : (
           <div
             className="text-[11px] font-mono text-[#71717A] truncate mt-0.5"
@@ -147,11 +138,7 @@ export const QueueJobCard: React.FC<QueueJobCardProps> = ({
 
       {/* Column 4: Status Tag */}
       <div>
-        {isLocalRendering ? (
-          <span className="inline-flex items-center justify-center px-2 h-6 rounded-[6px] text-[11px] font-medium bg-[#DCFCE7] text-[#15803D] whitespace-nowrap">
-            書出中
-          </span>
-        ) : isFailed ? (
+        {isFailed ? (
           <span className="inline-flex items-center justify-center px-2 h-6 rounded-[6px] text-[11px] font-medium bg-[#FEE2E2] text-[#B91C1C] whitespace-nowrap">
             失敗
           </span>
@@ -180,16 +167,11 @@ export const QueueJobCard: React.FC<QueueJobCardProps> = ({
         )}
         <button
           type="button"
-          disabled={isLocalRendering}
           onClick={(e) => {
             e.stopPropagation();
-            if (!isLocalRendering) onOpenJobSettings(job.id);
+            onOpenJobSettings(job.id);
           }}
-          className={`w-7 h-7 rounded-[6px] flex items-center justify-center transition-colors ${
-            isLocalRendering
-              ? 'opacity-40 cursor-not-allowed text-[#A1A1AA]'
-              : 'text-[#71717A] hover:text-[#111111] hover:bg-[#E3E5E8] cursor-pointer'
-          }`}
+          className="w-7 h-7 rounded-[6px] flex items-center justify-center transition-colors text-[#71717A] hover:text-[#111111] hover:bg-[#E3E5E8] cursor-pointer"
           title="個別設定"
           aria-label="個別設定"
         >

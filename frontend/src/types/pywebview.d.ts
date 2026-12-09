@@ -5,6 +5,7 @@ import {
   ColabHealthInfo,
   InitialDataPayload,
   JobSettings,
+  ReservationDraft,
   ReservationJob,
 } from './models';
 
@@ -13,6 +14,7 @@ import {
  */
 export interface BackendApi {
   get_initial_data(): Promise<InitialDataPayload>;
+  save_reservation_draft?(draft: ReservationDraft): Promise<ReservationDraft>;
   select_video_files(): Promise<string[]>;
   select_directory(title?: string): Promise<string | null>;
   add_reservations(

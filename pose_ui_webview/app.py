@@ -342,13 +342,31 @@ def launch_webview_gui(
         thumbnail_daemon.enqueue_jobs(backend_api.reservations.snapshot_jobs())
 
     def on_closing() -> bool:
-        if getattr(backend_api, "queue_active", False):
-            msg = (
-                "現在解析が実行中です。\n"
-                "解析を中断してアプリケーションを終了しますか？\n\n"
-                "※ 中断した動画は次回起動時に未完了として残ります。"
-            )
-            title = "解析を中断して終了"
+        queue_active = bool(getattr(backend_api, "queue_active", False))
+        wm = getattr(backend_api, "worker_manager", None)
+        has_local_rendering = bool(wm and getattr(wm, "has_local_rendering", False))
+        if queue_active or has_local_rendering:
+            if queue_active and has_local_rendering:
+                msg = (
+                    "現在、解析およびローカル MP4 動画の書き出しが実行中です。\n"
+                    "中断してアプリケーションを終了しますか？\n\n"
+                    "※ 未完了の動画は次回起動時に待機リストへ戻ります。"
+                )
+                title = "解析・動画書き出しを中断して終了"
+            elif queue_active:
+                msg = (
+                    "現在解析が実行中です。\n"
+                    "解析を中断してアプリケーションを終了しますか？\n\n"
+                    "※ 中断した動画は次回起動時に未完了として残ります。"
+                )
+                title = "解析を中断して終了"
+            else:
+                msg = (
+                    "現在、推論完了済み動画のローカル MP4 書き出しを実行中です。\n"
+                    "終了すると動画の書き出しが途中で止まります。終了しますか？\n\n"
+                    "※ 未完了の書き出しは次回起動時に待機リストへ戻ります。"
+                )
+                title = "動画書き出しを中断して終了"
             try:
                 confirmed = window.create_confirmation_dialog(title, msg)
                 if not bool(confirmed):
@@ -357,8 +375,9 @@ def launch_webview_gui(
                 logger.warning("Confirmation dialog failed during closing: %s", exc)
                 return False
 
-            backend_api.cancel_current_job()
-            time.sleep(0.3)
+            if queue_active:
+                backend_api.cancel_current_job()
+                time.sleep(0.3)
 
         return True
 

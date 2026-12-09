@@ -162,6 +162,7 @@ class BackendApi:
         )
         self.colab_config_file = self.base_dir / ".colab_config.json"
         self.queue_file = self.base_dir / "analysis_queue.json"
+        self.draft_file = self.base_dir / ".reservation_draft.json"
 
         # Engine defaults & choice specifications
         raw_defaults = engine_defaults if engine_defaults is not None else getattr(gui, "ENGINE_DEFAULTS", {})
@@ -295,6 +296,7 @@ class BackendApi:
                     if k not in JOB_SCOPED_SETTING_KEYS and k != "OUTPUT_DIRECTORY"
                 },
                 "queue": queue_data,
+                "reservation_draft": self._load_reservation_draft(),
                 "system": {
                     "output_root": str(self.reservations.output_root),
                     "is_processing": self.is_processing,
@@ -308,6 +310,80 @@ class BackendApi:
                 },
                 "choices": choices_data,
             }
+
+    # ---- Reservation Draft Persistence ---------------------------------------
+
+    @staticmethod
+    def _empty_reservation_draft() -> dict[str, Any]:
+        return {
+            "version": 1,
+            "videos": [],
+            "single_dest": "",
+            "custom_dest_touched": False,
+            "parent_root": "",
+            "parent_root_touched": False,
+        }
+
+    @classmethod
+    def _normalize_reservation_draft(cls, raw: Any) -> dict[str, Any]:
+        base = cls._empty_reservation_draft()
+        if not isinstance(raw, dict):
+            return base
+        raw_videos = raw.get("videos")
+        videos: list[str] = []
+        seen: set[str] = set()
+        if isinstance(raw_videos, list):
+            for item in raw_videos:
+                if isinstance(item, str):
+                    cleaned = item.strip()
+                    if cleaned and cleaned not in seen:
+                        seen.add(cleaned)
+                        videos.append(cleaned)
+        base["videos"] = videos
+        base["single_dest"] = str(raw.get("single_dest") or "").strip()
+        base["custom_dest_touched"] = bool(raw.get("custom_dest_touched", False))
+        base["parent_root"] = str(raw.get("parent_root") or "").strip()
+        base["parent_root_touched"] = bool(raw.get("parent_root_touched", False))
+        return base
+
+    def _load_reservation_draft(self) -> dict[str, Any]:
+        with self._lock:
+            if not self.draft_file.is_file():
+                return self._empty_reservation_draft()
+            try:
+                data = json.loads(self.draft_file.read_text(encoding="utf-8"))
+                normalized = self._normalize_reservation_draft(data)
+                if normalized["videos"]:
+                    self.register_allowed_videos(normalized["videos"])
+                return normalized
+            except Exception as exc:
+                logger.warning("Could not read reservation draft from %s (%s)", self.draft_file, exc)
+                return self._empty_reservation_draft()
+
+    def _clear_reservation_draft(self) -> None:
+        with self._lock:
+            try:
+                if self.draft_file.exists():
+                    self.draft_file.unlink()
+            except OSError as exc:
+                logger.warning("Could not remove reservation draft %s: %s", self.draft_file, exc)
+
+    def save_reservation_draft(self, draft: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Persists the in-progress Add Reservation draft across app restarts."""
+        with self._lock:
+            normalized = self._normalize_reservation_draft(draft)
+            is_empty = (
+                len(normalized["videos"]) == 0
+                and not normalized["custom_dest_touched"]
+                and not normalized["parent_root_touched"]
+            )
+            if is_empty:
+                self._clear_reservation_draft()
+                return self._empty_reservation_draft()
+            if normalized["videos"]:
+                self.register_allowed_videos(normalized["videos"])
+            write_json(self.draft_file, normalized)
+            return deepcopy(normalized)
 
     # ---- 2-4. Native Windows Dialog Endpoints --------------------------------
 
@@ -401,6 +477,25 @@ class BackendApi:
                 output_names=self._output_names_fn,
                 custom_destination=custom_dest,
             )
+
+            # Sync last-used parent output folder to both queue metadata and gui_settings.json
+            remembered_root: Optional[str] = None
+            if custom_dest is not None:
+                resolved_dest = Path(custom_dest).expanduser().resolve()
+                if resolved_dest.parent and str(resolved_dest.parent) != str(resolved_dest):
+                    remembered_root = str(resolved_dest.parent)
+            elif parent_root:
+                remembered_root = str(Path(parent_root).expanduser().resolve())
+
+            if remembered_root:
+                self.reservations.set_output_root(remembered_root)
+                self.default_settings["OUTPUT_ROOT"] = remembered_root
+                for job_key in JOB_SCOPED_SETTING_KEYS:
+                    self.default_settings.pop(job_key, None)
+                self.default_settings.pop("OUTPUT_DIRECTORY", None)
+                write_json(self.settings_file, self.default_settings)
+
+            self._clear_reservation_draft()
 
             for job in created:
                 self._allowed_video_paths.add(self._normalize_video_key(job.video))
@@ -1122,10 +1217,12 @@ class BackendApi:
             jobs_payload = [self.serialize_job(j) for j in self.reservations.snapshot_jobs()]
             active_id = self.current_job_id
             queue_active = self.is_processing
+            output_root = str(self.reservations.output_root)
         payload = {
             "jobs": jobs_payload,
             "active_job_id": active_id,
             "queue_active": queue_active,
+            "output_root": output_root,
         }
         escaped_payload = json.dumps(payload, ensure_ascii=False)
         escaped_jobs = json.dumps(jobs_payload, ensure_ascii=False)

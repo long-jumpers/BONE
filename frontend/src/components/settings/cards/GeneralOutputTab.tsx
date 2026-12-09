@@ -50,14 +50,6 @@ export const GeneralOutputTab: React.FC<GeneralOutputTabProps> = ({
 
   return (
     <div className="space-y-3">
-      {/* Pose Model Compatibility Warning Banner */}
-      {rtmlibWarning && (
-        <div className="flex items-center gap-2 p-3 bg-[#FEE2E2] rounded-[6px] text-xs text-[#B91C1C] font-medium">
-          <AlertTriangle className="w-4 h-4 flex-shrink-0 text-[#B91C1C]" strokeWidth={1.6} />
-          <span>{rtmlibWarning}</span>
-        </div>
-      )}
-
       {/* 姿勢推定エンジン切り替え */}
       <div className="bg-white rounded-[14px] p-5">
         <div className="mb-3">
@@ -225,6 +217,17 @@ export const GeneralOutputTab: React.FC<GeneralOutputTabProps> = ({
           />
         </div>
       </div>
+
+      {/* Pose Model Compatibility Warning Banner (placed right above the active pose engine card) */}
+      {rtmlibWarning && (
+        <div
+          role="alert"
+          className="flex items-center gap-2 p-3 bg-[#FEE2E2] border border-[#B91C1C]/20 rounded-[10px] text-xs text-[#B91C1C] font-medium"
+        >
+          <AlertTriangle className="w-4 h-4 flex-shrink-0 text-[#B91C1C]" strokeWidth={1.6} />
+          <span>{rtmlibWarning}</span>
+        </div>
+      )}
 
       {/* 選択中の推論エンジン専用設定 */}
       {poseEngine === 'rtmpose' ? (

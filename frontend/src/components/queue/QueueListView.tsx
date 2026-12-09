@@ -6,31 +6,43 @@ import { ReservationJob } from '../../types/models';
 
 export interface QueueListViewProps {
   jobs: ReservationJob[];
+  filterMode: QueueFilterMode;
+  onChangeFilterMode: (mode: QueueFilterMode) => void;
+  searchQuery: string;
+  onChangeSearchQuery: (query: string) => void;
+  selectedIds: string[];
+  onSelectionChange: (selectedIds: string[]) => void;
+  lastAnchorId: string | null;
+  onChangeLastAnchorId: (id: string | null) => void;
   onOpenAddReservation: (initialVideos?: string[]) => void;
   onOpenJobSettings: (jobId: string) => void;
   onDeleteJobs: (jobIds: string[]) => void;
   onMoveJob: (jobId: string, direction: 'up' | 'down') => void;
   onReorderJob?: (jobId: string, targetVisibleIndex: number) => void;
   onRetryJob: (jobId: string) => void;
-  onSelectionChange?: (selectedIds: string[]) => void;
 }
 
 export const QueueListView: React.FC<QueueListViewProps> = ({
   jobs,
+  filterMode,
+  onChangeFilterMode,
+  searchQuery,
+  onChangeSearchQuery,
+  selectedIds,
+  onSelectionChange,
+  lastAnchorId,
+  onChangeLastAnchorId,
   onOpenAddReservation,
   onOpenJobSettings,
   onDeleteJobs,
   onMoveJob,
   onReorderJob,
   onRetryJob,
-  onSelectionChange,
 }) => {
-  // Display pending, failed, and background local-rendering jobs in the active queue list
+  // Display ONLY pending and failed jobs in the reservation queue
+  // (Background local MP4 rendering jobs are displayed in LocalRenderStatusStrip)
   const visibleJobs = useMemo(
-    () =>
-      jobs.filter(
-        (j) => j.state === 'pending' || j.state === 'failed' || Boolean(j.local_rendering)
-      ),
+    () => jobs.filter((j) => j.state === 'pending' || j.state === 'failed'),
     [jobs]
   );
 
@@ -43,10 +55,6 @@ export const QueueListView: React.FC<QueueListViewProps> = ({
     [jobs]
   );
 
-  const [filterMode, setFilterMode] = useState<QueueFilterMode>('all');
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [lastAnchorId, setLastAnchorId] = useState<string | null>(null);
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
 
   const filteredJobs = useMemo(() => {
@@ -65,49 +73,40 @@ export const QueueListView: React.FC<QueueListViewProps> = ({
   const canReorder = filterMode === 'all' && searchQuery.trim() === '';
 
   useEffect(() => {
-    const selectableSet = new Set(
-      visibleJobs.filter((j) => !j.local_rendering).map((j) => j.id)
-    );
-    setSelectedIds((prev) => {
-      const next = prev.filter((id) => selectableSet.has(id));
-      return next.length === prev.length ? prev : next;
-    });
-    if (lastAnchorId && !selectableSet.has(lastAnchorId)) {
-      setLastAnchorId(null);
+    const selectableSet = new Set(visibleJobs.map((j) => j.id));
+    const pruned = selectedIds.filter((id) => selectableSet.has(id));
+    if (pruned.length !== selectedIds.length) {
+      onSelectionChange(pruned);
     }
-  }, [visibleJobs, lastAnchorId]);
-
-  useEffect(() => {
-    onSelectionChange?.(selectedIds);
-  }, [selectedIds, onSelectionChange]);
+    if (lastAnchorId && !selectableSet.has(lastAnchorId)) {
+      onChangeLastAnchorId(null);
+    }
+  }, [visibleJobs, selectedIds, lastAnchorId, onSelectionChange, onChangeLastAnchorId]);
 
   // Selection logic supporting single, Ctrl (toggle), and Shift (range)
   const handleSelect = (e: React.MouseEvent, jobId: string) => {
     const targetJob = visibleJobs.find((j) => j.id === jobId);
-    if (!targetJob || targetJob.local_rendering) return;
+    if (!targetJob) return;
 
     if (e.ctrlKey || e.metaKey) {
       if (selectedIds.includes(jobId)) {
-        setSelectedIds(selectedIds.filter((id) => id !== jobId));
+        onSelectionChange(selectedIds.filter((id) => id !== jobId));
       } else {
-        setSelectedIds([...selectedIds, jobId]);
+        onSelectionChange([...selectedIds, jobId]);
       }
-      setLastAnchorId(jobId);
+      onChangeLastAnchorId(jobId);
     } else if (e.shiftKey && lastAnchorId) {
       const anchorIdx = filteredJobs.findIndex((j) => j.id === lastAnchorId);
       const currentIdx = filteredJobs.findIndex((j) => j.id === jobId);
       if (anchorIdx !== -1 && currentIdx !== -1) {
         const start = Math.min(anchorIdx, currentIdx);
         const end = Math.max(anchorIdx, currentIdx);
-        const rangeIds = filteredJobs
-          .slice(start, end + 1)
-          .filter((j) => !j.local_rendering)
-          .map((j) => j.id);
-        setSelectedIds(Array.from(new Set([...selectedIds, ...rangeIds])));
+        const rangeIds = filteredJobs.slice(start, end + 1).map((j) => j.id);
+        onSelectionChange(Array.from(new Set([...selectedIds, ...rangeIds])));
       }
     } else {
-      setSelectedIds([jobId]);
-      setLastAnchorId(jobId);
+      onSelectionChange([jobId]);
+      onChangeLastAnchorId(jobId);
     }
   };
 
@@ -119,14 +118,15 @@ export const QueueListView: React.FC<QueueListViewProps> = ({
     selectedCount === 1 && selectedIndex !== -1 && selectedIndex < visibleJobs.length - 1;
 
   const handleClearSelection = () => {
-    setSelectedIds([]);
-    setLastAnchorId(null);
+    onSelectionChange([]);
+    onChangeLastAnchorId(null);
   };
 
   const handleDelete = () => {
     if (selectedIds.length > 0) {
       onDeleteJobs(selectedIds);
-      setSelectedIds([]);
+      onSelectionChange([]);
+      onChangeLastAnchorId(null);
     }
   };
 
@@ -179,9 +179,9 @@ export const QueueListView: React.FC<QueueListViewProps> = ({
       {/* Contextual Queue Toolbar */}
       <QueueToolbar
         filterMode={filterMode}
-        onChangeFilterMode={setFilterMode}
+        onChangeFilterMode={onChangeFilterMode}
         searchQuery={searchQuery}
-        onChangeSearchQuery={setSearchQuery}
+        onChangeSearchQuery={onChangeSearchQuery}
         totalCount={visibleJobs.length}
         pendingCount={pendingCount}
         failedCount={failedCount}
