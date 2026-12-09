@@ -584,6 +584,15 @@ class AnalysisWorkerManager:
                             job.output,
                             cancel_event=self._shutdown_event,
                         )
+                        try:
+                            gui.normalize_colab_metadata_files(
+                                job.output,
+                                job.video,
+                                job.settings,
+                                execution_target="colab",
+                            )
+                        except Exception as meta_exc:
+                            logger.warning("Failed to normalize Colab metadata for %s: %s", job.id, meta_exc)
                         self._submit_local_render(job, log_path)
                         if self._stop_requested.is_set():
                             break

@@ -366,17 +366,24 @@ class ColabClient:
                     if info.is_dir():
                         continue
                     rel_name = info.filename.replace("\\", "/")
-                    if rel_name.startswith("/") or ".." in Path(rel_name).parts:
+                    rel_parts = [p for p in Path(rel_name).parts if p not in ("", ".")]
+                    if (
+                        not rel_parts
+                        or rel_name.startswith("/")
+                        or ".." in rel_parts
+                        or ":" in rel_parts[0]
+                    ):
                         raise ValueError(f"Unsafe ZIP entry path rejected: {info.filename!r}")
                     # Reject symlinks encoded in Unix external_attr
                     if (info.external_attr >> 16) & 0o170000 == 0o120000:
                         raise ValueError(f"Symlink ZIP entry rejected: {info.filename!r}")
-                    target = (dest_resolved / Path(rel_name).name).resolve()
+                    target = (dest_resolved / Path(*rel_parts)).resolve()
                     if not target.is_relative_to(dest_resolved):
                         raise ValueError(f"ZIP entry escapes destination directory: {info.filename!r}")
                     members.append((info, target))
 
                 for info, target in members:
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     tmp_target = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.tmp"
                     try:
                         with zf.open(info, "r") as src_f, tmp_target.open("wb") as dst_f:

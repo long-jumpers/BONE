@@ -1059,13 +1059,13 @@ class BackendApi:
         try:
             if self._output_names_fn is None:
                 return {
-                    "OUTPUT_VIDEO_NAME": f"{p.name}.mp4",
-                    "OUTPUT_CROP_VIDEO_NAME": f"{p.name}-crop.mp4",
-                    "OUTPUT_CROP_SKELETON_VIDEO_NAME": f"{p.name}-crop-skeleton.mp4",
-                    "OUTPUT_CSV_NAME": f"{p.name}.csv",
-                    "OUTPUT_METADATA_NAME": f"{p.name}_metadata.txt",
+                    "OUTPUT_VIDEO_NAME": f"videos/{p.name}_skeleton.mp4",
+                    "OUTPUT_CROP_VIDEO_NAME": f"videos/{p.name}_crop_raw.mp4",
+                    "OUTPUT_CROP_SKELETON_VIDEO_NAME": f"videos/{p.name}_crop_skeleton.mp4",
+                    "OUTPUT_CSV_NAME": f"data/{p.name}_keypoints.csv",
+                    "OUTPUT_METADATA_NAME": f"{p.name}_summary.txt",
                     "OUTPUT_METADATA_JSON_NAME": f"{p.name}_metadata.json",
-                    "OUTPUT_NPZ_NAME": f"{p.name}.npz",
+                    "OUTPUT_NPZ_NAME": f"data/{p.name}_pose.npz",
                 }
             return self._output_names_fn(p)
         except (ValueError, OSError):

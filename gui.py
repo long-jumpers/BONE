@@ -4,6 +4,8 @@ import argparse
 from collections.abc import Callable
 from copy import deepcopy
 import csv
+from datetime import datetime
+import hashlib
 import importlib
 import json
 import math
@@ -32,7 +34,7 @@ from pose_estimators import (
     resolve_vitpose_selection,
     validate_pose_settings,
 )
-from pose_estimators.base import get_udp_warp_matrix
+from pose_estimators.base import COCO_SKELETON_EDGES, get_udp_warp_matrix
 from pose_estimators.factory import normalize_pose_engine
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -56,13 +58,43 @@ OUTPUT_ROOT = (
     / "踏切左-SONY"
 )
 OUTPUT_FOLDER_NAME = "踏切左-7"
-OUTPUT_VIDEO_NAME = "踏切左-7.mp4"
-OUTPUT_CROP_VIDEO_NAME = "踏切左-7-crop.mp4"
-OUTPUT_CROP_SKELETON_VIDEO_NAME = "踏切左-7-crop-skeleton.mp4"
-OUTPUT_CSV_NAME = "踏切左-7.csv"
-OUTPUT_METADATA_NAME = "踏切左-7_metadata.txt"
+OUTPUT_VIDEO_NAME = "videos/踏切左-7_skeleton.mp4"
+OUTPUT_CROP_VIDEO_NAME = "videos/踏切左-7_crop_raw.mp4"
+OUTPUT_CROP_SKELETON_VIDEO_NAME = "videos/踏切左-7_crop_skeleton.mp4"
+OUTPUT_CSV_NAME = "data/踏切左-7_keypoints.csv"
+OUTPUT_METADATA_NAME = "踏切左-7_summary.txt"
 OUTPUT_METADATA_JSON_NAME = "踏切左-7_metadata.json"
-OUTPUT_NPZ_NAME = "踏切左-7.npz"
+OUTPUT_NPZ_NAME = "data/踏切左-7_pose.npz"
+
+OUTPUT_SCHEMA_VERSION = "2.0"
+COORDINATE_CONVENTION = "udp_pixel_center_0_to_wh_minus_1"
+
+QUALITY_FLAG_NO_POSE = 1 << 0
+QUALITY_FLAG_BOX_INTERPOLATED = 1 << 1
+QUALITY_FLAG_LOW_KEYPOINT_SCORE = 1 << 2
+QUALITY_FLAG_HIGH_FLIP_INCONSISTENCY = 1 << 3
+QUALITY_FLAG_KEYPOINT_JUMP = 1 << 4
+QUALITY_FLAG_OTHER_PERSON_OVERLAP = 1 << 5
+
+QUALITY_FLAG_DEFINITIONS: dict[str, int] = {
+    "no_pose": QUALITY_FLAG_NO_POSE,
+    "box_interpolated": QUALITY_FLAG_BOX_INTERPOLATED,
+    "low_keypoint_score": QUALITY_FLAG_LOW_KEYPOINT_SCORE,
+    "high_flip_inconsistency": QUALITY_FLAG_HIGH_FLIP_INCONSISTENCY,
+    "keypoint_jump": QUALITY_FLAG_KEYPOINT_JUMP,
+    "other_person_overlap": QUALITY_FLAG_OTHER_PERSON_OVERLAP,
+}
+
+COCO_KEYPOINTS_EN = [
+    "nose", "left_eye", "right_eye", "left_ear", "right_ear",
+    "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
+    "left_wrist", "right_wrist", "left_hip", "right_hip",
+    "left_knee", "right_knee", "left_ankle", "right_ankle",
+]
+
+COCO_FLIP_PAIRS: list[list[int]] = [
+    [1, 2], [3, 4], [5, 6], [7, 8], [9, 10], [11, 12], [13, 14], [15, 16],
+]
 
 # YOLO/ByteTrack設定。YOLO_MODELは初回実行時に自動ダウンロードされます。
 # 高速なnではなく、精度優先のmを使用します。
@@ -280,10 +312,13 @@ def normalize_legacy_rtmlib_settings(settings: dict) -> dict:
 
     folder_name = str(out.get("OUTPUT_FOLDER_NAME") or "").strip()
     if folder_name:
-        out.setdefault("OUTPUT_CROP_VIDEO_NAME", f"{folder_name}-crop.mp4")
-        out.setdefault("OUTPUT_CROP_SKELETON_VIDEO_NAME", f"{folder_name}-crop-skeleton.mp4")
+        out.setdefault("OUTPUT_VIDEO_NAME", f"videos/{folder_name}_skeleton.mp4")
+        out.setdefault("OUTPUT_CROP_VIDEO_NAME", f"videos/{folder_name}_crop_raw.mp4")
+        out.setdefault("OUTPUT_CROP_SKELETON_VIDEO_NAME", f"videos/{folder_name}_crop_skeleton.mp4")
+        out.setdefault("OUTPUT_CSV_NAME", f"data/{folder_name}_keypoints.csv")
+        out.setdefault("OUTPUT_METADATA_NAME", f"{folder_name}_summary.txt")
         out.setdefault("OUTPUT_METADATA_JSON_NAME", f"{folder_name}_metadata.json")
-        out.setdefault("OUTPUT_NPZ_NAME", f"{folder_name}.npz")
+        out.setdefault("OUTPUT_NPZ_NAME", f"data/{folder_name}_pose.npz")
     if "VITPOSE_PRECISION" in out:
         prec = str(out.get("VITPOSE_PRECISION") or "fp16").strip().lower()
         out["VITPOSE_PRECISION"] = prec if prec in ("fp16", "fp32") else "fp16"
@@ -316,19 +351,34 @@ def build_job_summary(settings: dict) -> dict:
 
 
 def output_names(output_directory: Path) -> dict[str, str]:
-    """選択された出力フォルダ名から出力ファイル名を作ります。"""
+    """選択された出力フォルダ名から v2.0 出力相対パス一覧を作ります。"""
     name = output_directory.name
     if not name:
         raise ValueError("出力先フォルダを指定してください。")
     return {
-        "OUTPUT_VIDEO_NAME": f"{name}.mp4",
-        "OUTPUT_CROP_VIDEO_NAME": f"{name}-crop.mp4",
-        "OUTPUT_CROP_SKELETON_VIDEO_NAME": f"{name}-crop-skeleton.mp4",
-        "OUTPUT_CSV_NAME": f"{name}.csv",
-        "OUTPUT_METADATA_NAME": f"{name}_metadata.txt",
+        "OUTPUT_VIDEO_NAME": f"videos/{name}_skeleton.mp4",
+        "OUTPUT_CROP_VIDEO_NAME": f"videos/{name}_crop_raw.mp4",
+        "OUTPUT_CROP_SKELETON_VIDEO_NAME": f"videos/{name}_crop_skeleton.mp4",
+        "OUTPUT_CSV_NAME": f"data/{name}_keypoints.csv",
+        "OUTPUT_METADATA_NAME": f"{name}_summary.txt",
         "OUTPUT_METADATA_JSON_NAME": f"{name}_metadata.json",
-        "OUTPUT_NPZ_NAME": f"{name}.npz",
+        "OUTPUT_NPZ_NAME": f"data/{name}_pose.npz",
     }
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute lowercase SHA-256 hex digest of a file in streaming chunks."""
+    hasher = hashlib.sha256()
+    try:
+        with Path(path).open("rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    except OSError:
+        return ""
 
 
 def find_input_video() -> Path:
@@ -462,7 +512,11 @@ def write_video_metadata(
     yolo_model: str | None = None,
     pose_engine_label: str | None = None,
     target_stable_id: int | None = None,
+    source_sha256: str | None = None,
+    execution_target: str | None = None,
+    quality_summary: dict | None = None,
 ) -> None:
+    del target_stable_id  # Intentionally omitted in v2.0 summary output
     eff_playback_fps = float(playback_fps if playback_fps is not None else fps)
     eff_capture_fps = float(capture_fps if capture_fps is not None else eff_playback_fps)
     duration_seconds = total_frames / eff_capture_fps if eff_capture_fps > 0 else 0.0
@@ -475,10 +529,14 @@ def write_video_metadata(
     vfr_text = "はい (VFR警告)" if is_vfr else ("いいえ (CFR)" if is_vfr is not None else "未計測")
 
     lines = [
-        "元動画情報",
-        "====================",
+        "解析サマリー (Output Schema v2.0)",
+        "====================================",
         f"元動画: {input_video.resolve()}",
         f"動画名: {input_video.name}",
+    ]
+    if source_sha256:
+        lines.append(f"元動画SHA-256: {source_sha256}")
+    lines.extend([
         f"確定実フレーム数: {total_frames}",
         f"コンテナ情報フレーム数: {container_frames}",
         f"解像度（横 x 縦）: {width} x {height}",
@@ -486,14 +544,110 @@ def write_video_metadata(
         f"コンテナ再生FPS: {eff_playback_fps:.6f}",
         f"VFR検知: {vfr_text}",
         f"実時間（秒）: {duration_seconds:.3f}",
-    ]
+    ])
+    if execution_target:
+        lines.append(f"実行環境: {execution_target}")
     if yolo_model:
         lines.append(f"人物検出AI (YOLO): {yolo_model}")
     if pose_engine_label:
         lines.append(f"骨格推定AI: {pose_engine_label}")
-    if target_stable_id is not None:
-        lines.append(f"解析対象トラッキングID: {target_stable_id}")
+    if isinstance(quality_summary, dict) and quality_summary:
+        lines.extend([
+            "",
+            "品質サマリー",
+            "------------------------------------",
+            f"クリーンフレーム: {quality_summary.get('clean_frames', 0)} / {quality_summary.get('total_frames', total_frames)} ({quality_summary.get('clean_ratio', 0.0) * 100:.1f}%)",
+            f"YOLO実測フレーム: {quality_summary.get('observed_box_frames', 0)} / 線形補間: {quality_summary.get('interpolated_box_frames', 0)} / 未検出: {quality_summary.get('missing_box_frames', 0)}",
+            f"他人物重なりフレーム: {quality_summary.get('other_overlap_frames', 0)} / 急ジャンプ検知: {quality_summary.get('jump_frames', 0)}",
+        ])
+        mean_score = quality_summary.get("mean_keypoint_score")
+        if mean_score is not None:
+            lines.append(f"平均関節スコア: {mean_score:.4f}")
+        mean_flip = quality_summary.get("mean_flip_consistency_px")
+        if mean_flip is not None:
+            lines.append(f"平均Flipズレ量: {mean_flip:.3f} px (crop)")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def normalize_colab_metadata_files(
+    output_dir: Path | str,
+    local_video: Path | str,
+    settings: dict | None = None,
+    execution_target: str = "colab",
+) -> None:
+    """Rewrite Colab-generated metadata.json and summary.txt with real local video metadata."""
+    out_dir = Path(output_dir)
+    vid_path = Path(local_video)
+    cfg = dict(settings or {})
+    default_names = output_names(out_dir)
+
+    meta_json_path = out_dir / (cfg.get("OUTPUT_METADATA_JSON_NAME") or default_names["OUTPUT_METADATA_JSON_NAME"])
+    summary_txt_path = out_dir / (cfg.get("OUTPUT_METADATA_NAME") or default_names["OUTPUT_METADATA_NAME"])
+    if not meta_json_path.is_file():
+        return
+
+    try:
+        payload = json.loads(meta_json_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return
+    except Exception:
+        return
+
+    sha256_hex = compute_file_sha256(vid_path) if vid_path.is_file() else ""
+    video_section = payload.setdefault("video", {})
+    video_section["source_path"] = str(vid_path.resolve())
+    video_section["video_name"] = vid_path.name
+    if sha256_hex:
+        video_section["source_sha256"] = sha256_hex
+
+    tags_section = payload.setdefault("tags", {})
+    tags_section.setdefault("subject_id", "")
+    tags_section.setdefault("camera_id", "")
+    tags_section.setdefault("session_id", "")
+    tags_section["source_parent_folder"] = vid_path.parent.name
+    tags_section.setdefault("notes", "")
+
+    exec_section = payload.setdefault("execution", {})
+    exec_section["execution_target"] = execution_target
+
+    payload["outputs"] = {
+        "summary_txt": str(cfg.get("OUTPUT_METADATA_NAME") or default_names["OUTPUT_METADATA_NAME"]),
+        "metadata_json": str(cfg.get("OUTPUT_METADATA_JSON_NAME") or default_names["OUTPUT_METADATA_JSON_NAME"]),
+        "video": str(cfg.get("OUTPUT_VIDEO_NAME") or default_names["OUTPUT_VIDEO_NAME"]),
+        "crop_video": str(cfg.get("OUTPUT_CROP_VIDEO_NAME") or default_names["OUTPUT_CROP_VIDEO_NAME"]),
+        "crop_skeleton_video": str(cfg.get("OUTPUT_CROP_SKELETON_VIDEO_NAME") or default_names["OUTPUT_CROP_SKELETON_VIDEO_NAME"]),
+        "csv": str(cfg.get("OUTPUT_CSV_NAME") or default_names["OUTPUT_CSV_NAME"]),
+        "npz": str(cfg.get("OUTPUT_NPZ_NAME") or default_names["OUTPUT_NPZ_NAME"]),
+    }
+
+    meta_json_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_json_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    ai_section = payload.get("ai") or {}
+    detector_info = ai_section.get("person_detector") or {}
+    pose_info = ai_section.get("pose_estimator") or {}
+    write_video_metadata(
+        vid_path,
+        summary_txt_path,
+        int(video_section.get("actual_frame_count") or 0),
+        int(video_section.get("width") or 0),
+        int(video_section.get("height") or 0),
+        float(video_section.get("playback_fps") or 30.0),
+        metadata_total_frames=int(video_section.get("container_frame_count") or video_section.get("actual_frame_count") or 0),
+        playback_fps=float(video_section.get("playback_fps") or 30.0),
+        capture_fps=float(video_section.get("capture_fps") or video_section.get("playback_fps") or 30.0),
+        capture_fps_source=str(video_section.get("capture_fps_source") or "container_fallback"),
+        is_vfr=bool(video_section.get("is_vfr", False)),
+        yolo_model=str(detector_info.get("model") or ""),
+        pose_engine_label=str(pose_info.get("display_name") or ""),
+        source_sha256=sha256_hex or str(video_section.get("source_sha256") or ""),
+        execution_target=execution_target,
+        quality_summary=payload.get("quality_summary"),
+    )
 
 
 def box_center(box) -> tuple[float, float]:
@@ -811,12 +965,12 @@ def bbox_iou(first, second) -> float:
 
 
 def get_csv_fieldnames() -> list[str]:
-    fieldnames = ["frame", "time_seconds", "person_0_id"]
-    for name in COCO_KEYPOINTS:
+    fieldnames = ["frame", "time_seconds"]
+    for name in COCO_KEYPOINTS_EN:
         fieldnames.extend([
-            f"person_0_{name}_x",
-            f"person_0_{name}_y",
-            f"person_0_{name}_score",
+            f"{name}_x",
+            f"{name}_y",
+            f"{name}_score",
         ])
     return fieldnames
 
@@ -828,12 +982,11 @@ def make_csv_row(frame_data: dict) -> dict:
     }
     persons = frame_data.get("persons") or []
     person = persons[0] if persons else None
-    row["person_0_id"] = "" if person is None else person["person_id"]
-    for name in COCO_KEYPOINTS:
-        keypoint = None if person is None else person[name]
-        row[f"person_0_{name}_x"] = "" if keypoint is None else keypoint["x"]
-        row[f"person_0_{name}_y"] = "" if keypoint is None else keypoint["y"]
-        row[f"person_0_{name}_score"] = "" if keypoint is None else keypoint["score"]
+    for name in COCO_KEYPOINTS_EN:
+        keypoint = None if person is None else person.get(name)
+        row[f"{name}_x"] = "" if keypoint is None else keypoint["x"]
+        row[f"{name}_y"] = "" if keypoint is None else keypoint["y"]
+        row[f"{name}_score"] = "" if keypoint is None else keypoint["score"]
     return row
 
 
@@ -893,6 +1046,11 @@ def stabilize_yolo_ids(
     detections = [
         {
             "bbox": tuple(float(value) for value in box.xyxy[0].tolist()),
+            "score": (
+                float(box.conf[0].item())
+                if getattr(box, "conf", None) is not None and len(box.conf) > 0
+                else float("nan")
+            ),
             "raw_track_id": None if box.id is None else int(box.id[0].item()),
         }
         for box in boxes
@@ -1162,6 +1320,215 @@ def compute_target_box_states(
         else:
             states.append(1)
     return states
+
+
+def build_detection_arrays(
+    frame_detections: list,
+    target_stable_id: int | None,
+    actual_t: int,
+):
+    """Build pickle-free CSR person detection arrays and per-frame target/other metadata."""
+    import numpy as np
+
+    all_boxes: list[list[float]] = []
+    all_scores: list[float] = []
+    offsets: list[int] = [0]
+    target_det_index = np.full((actual_t,), -1, dtype=np.int32)
+    target_box_score = np.full((actual_t,), np.nan, dtype=np.float32)
+    other_person_count = np.zeros((actual_t,), dtype=np.int16)
+
+    for t in range(actual_t):
+        dets = frame_detections[t] if t < len(frame_detections) else []
+        t_idx = -1
+        for local_i, det in enumerate(dets):
+            bbox = det.get("bbox")
+            if bbox is None or len(bbox) < 4:
+                continue
+            sc = det.get("score", float("nan"))
+            try:
+                sc_f = float(sc)
+            except (TypeError, ValueError):
+                sc_f = float("nan")
+            all_boxes.append([float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])])
+            all_scores.append(sc_f)
+            if target_stable_id is not None and det.get("stable_id") == target_stable_id and t_idx == -1:
+                t_idx = len(all_boxes) - 1 - offsets[-1]
+                target_det_index[t] = t_idx
+                target_box_score[t] = sc_f
+        frame_count_dets = len(all_boxes) - offsets[-1]
+        offsets.append(len(all_boxes))
+        other_cnt = frame_count_dets - (1 if t_idx >= 0 else 0)
+        other_person_count[t] = max(0, min(32767, other_cnt))
+
+    return {
+        "all_person_boxes": (
+            np.asarray(all_boxes, dtype=np.float32)
+            if all_boxes
+            else np.empty((0, 4), dtype=np.float32)
+        ),
+        "all_person_scores": (
+            np.asarray(all_scores, dtype=np.float32)
+            if all_scores
+            else np.empty((0,), dtype=np.float32)
+        ),
+        "all_person_frame_offsets": np.asarray(offsets, dtype=np.int32),
+        "target_det_index": target_det_index,
+        "target_box_score": target_box_score,
+        "other_person_count": other_person_count,
+    }
+
+
+def compute_crop_other_overlap(
+    crop_centers,
+    crop_scales,
+    all_person_boxes,
+    all_person_frame_offsets,
+    target_det_index,
+    actual_t: int,
+):
+    """Compute per-frame maximum overlap ratio between the crop rectangle and any non-target person box."""
+    import numpy as np
+
+    overlaps = np.zeros((actual_t,), dtype=np.float32)
+    for t in range(actual_t):
+        if t >= len(crop_centers) or t >= len(crop_scales):
+            continue
+        cx, cy = float(crop_centers[t, 0]), float(crop_centers[t, 1])
+        sw, sh = float(crop_scales[t, 0]), float(crop_scales[t, 1])
+        if not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(sw) and math.isfinite(sh)):
+            continue
+        if sw <= 0.0 or sh <= 0.0:
+            continue
+        crop_x1 = cx - sw * 0.5
+        crop_y1 = cy - sh * 0.5
+        crop_x2 = cx + sw * 0.5
+        crop_y2 = cy + sh * 0.5
+        crop_area = max(sw * sh, 1e-6)
+
+        start = int(all_person_frame_offsets[t])
+        end = int(all_person_frame_offsets[t + 1])
+        t_local = int(target_det_index[t])
+        max_ratio = 0.0
+        for local_i, global_i in enumerate(range(start, end)):
+            if local_i == t_local:
+                continue
+            bx1, by1, bx2, by2 = (
+                float(all_person_boxes[global_i, 0]),
+                float(all_person_boxes[global_i, 1]),
+                float(all_person_boxes[global_i, 2]),
+                float(all_person_boxes[global_i, 3]),
+            )
+            ix1 = max(crop_x1, bx1)
+            iy1 = max(crop_y1, by1)
+            ix2 = min(crop_x2, bx2)
+            iy2 = min(crop_y2, by2)
+            if ix2 > ix1 and iy2 > iy1:
+                ratio = ((ix2 - ix1) * (iy2 - iy1)) / crop_area
+                if ratio > max_ratio:
+                    max_ratio = ratio
+        overlaps[t] = float(min(1.0, max(0.0, max_ratio)))
+    return overlaps
+
+
+def compute_temporal_quality_metrics(
+    keypoints_xy,
+    keypoints_score,
+    target_boxes,
+    box_state,
+    flip_consistency_px,
+    crop_overlap_other_iou,
+    keypoint_threshold: float,
+):
+    """Compute per-frame keypoint jump distances, uint16 quality bitflags, and summary stats."""
+    import numpy as np
+
+    actual_t = int(len(box_state))
+    jump_px = np.full((actual_t, 17), np.nan, dtype=np.float32)
+    flags = np.zeros((actual_t,), dtype=np.uint16)
+
+    if actual_t > 1:
+        diff = keypoints_xy[1:] - keypoints_xy[:-1]
+        valid_pair = np.isfinite(diff).all(axis=-1)
+        dist = np.hypot(diff[:, :, 0], diff[:, :, 1]).astype(np.float32)
+        jump_px[1:] = np.where(valid_pair, dist, np.nan)
+
+    for t in range(actual_t):
+        f = 0
+        kpts_t = keypoints_xy[t] if t < len(keypoints_xy) else None
+        scores_t = keypoints_score[t] if t < len(keypoints_score) else None
+        has_pose = (
+            kpts_t is not None
+            and scores_t is not None
+            and bool(np.isfinite(kpts_t).any())
+        )
+        if not has_pose:
+            f |= QUALITY_FLAG_NO_POSE
+        else:
+            low_count = int(np.sum((~np.isfinite(scores_t)) | (scores_t < keypoint_threshold)))
+            if low_count >= 4:
+                f |= QUALITY_FLAG_LOW_KEYPOINT_SCORE
+
+            if t < len(flip_consistency_px):
+                flip_t = flip_consistency_px[t]
+                valid_flip = np.isfinite(flip_t) & np.isfinite(scores_t) & (scores_t >= keypoint_threshold)
+                if np.any(valid_flip) and float(np.max(flip_t[valid_flip])) > 4.0:
+                    f |= QUALITY_FLAG_HIGH_FLIP_INCONSISTENCY
+
+            if t > 0:
+                jump_t = jump_px[t]
+                prev_scores = keypoints_score[t - 1]
+                valid_jump = (
+                    np.isfinite(jump_t)
+                    & np.isfinite(scores_t)
+                    & np.isfinite(prev_scores)
+                    & (scores_t >= keypoint_threshold)
+                    & (prev_scores >= keypoint_threshold)
+                )
+                if np.any(valid_jump):
+                    box_t = target_boxes[t]
+                    if np.isfinite(box_t).all():
+                        diag = math.hypot(
+                            max(1.0, float(box_t[2] - box_t[0])),
+                            max(1.0, float(box_t[3] - box_t[1])),
+                        )
+                    else:
+                        diag = 200.0
+                    jump_thr = max(20.0, 0.20 * diag)
+                    if float(np.max(jump_t[valid_jump])) > jump_thr:
+                        f |= QUALITY_FLAG_KEYPOINT_JUMP
+
+        if int(box_state[t]) == 2:
+            f |= QUALITY_FLAG_BOX_INTERPOLATED
+        if t < len(crop_overlap_other_iou) and float(crop_overlap_other_iou[t]) >= 0.10:
+            f |= QUALITY_FLAG_OTHER_PERSON_OVERLAP
+        flags[t] = np.uint16(f)
+
+    clean_frames = int(np.sum(flags == 0))
+    observed_frames = int(np.sum(box_state == 1))
+    interpolated_frames = int(np.sum(box_state == 2))
+    missing_frames = int(np.sum(box_state == 0))
+    overlap_frames = int(np.sum((flags & QUALITY_FLAG_OTHER_PERSON_OVERLAP) != 0))
+    jump_frames = int(np.sum((flags & QUALITY_FLAG_KEYPOINT_JUMP) != 0))
+
+    finite_scores = keypoints_score[np.isfinite(keypoints_score)] if actual_t > 0 else np.empty((0,), dtype=np.float32)
+    mean_score = float(np.mean(finite_scores)) if finite_scores.size > 0 else None
+
+    finite_flips = flip_consistency_px[np.isfinite(flip_consistency_px)] if actual_t > 0 else np.empty((0,), dtype=np.float32)
+    mean_flip = float(np.mean(finite_flips)) if finite_flips.size > 0 else None
+
+    summary = {
+        "total_frames": actual_t,
+        "clean_frames": clean_frames,
+        "clean_ratio": float(clean_frames / actual_t) if actual_t > 0 else 0.0,
+        "observed_box_frames": observed_frames,
+        "interpolated_box_frames": interpolated_frames,
+        "missing_box_frames": missing_frames,
+        "other_overlap_frames": overlap_frames,
+        "jump_frames": jump_frames,
+        "mean_keypoint_score": mean_score,
+        "mean_flip_consistency_px": mean_flip,
+    }
+    return jump_px, flags, summary
 
 
 def _is_torch_cuda_available(torch_mod) -> bool:
@@ -1824,6 +2191,7 @@ def run_yolo_pass(
         "is_vfr": is_vfr,
         "container_fps": float(container_fps),
         "effective_fps": float(effective_fps),
+        "frame_timestamps_ms": list(reader.frame_timestamps_ms),
     }
     print(f"YOLO処理フレーム数: {processed_frames}（動画情報の値: {total_frames}）", flush=True)
     print("PROGRESS:50:YOLO", flush=True)
@@ -1867,6 +2235,16 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
     )
 
     output_directory.mkdir(parents=True, exist_ok=True)
+    for out_p in (
+        output_video,
+        output_crop_video,
+        output_crop_skeleton_video,
+        output_csv,
+        output_metadata,
+        output_metadata_json,
+        output_npz,
+    ):
+        out_p.parent.mkdir(parents=True, exist_ok=True)
 
     metadata_capture = cv2.VideoCapture(str(input_video))
     if not metadata_capture.isOpened():
@@ -2054,9 +2432,16 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
             npz_crop_kpts: list[np.ndarray] = []
             npz_kpts_xy: list[np.ndarray] = []
             npz_kpts_score: list[np.ndarray] = []
+            npz_flip_consistency: list[np.ndarray] = []
 
             def _emit_pose_frame(
-                idx, frame, target_box, restored_keypoints, pose_scores, crop_info=None
+                idx,
+                frame,
+                target_box,
+                restored_keypoints,
+                pose_scores,
+                crop_info=None,
+                flip_consistency=None,
             ) -> None:
                 nonlocal frame_count, target_box_count, pose_success_count, last_progress
                 if target_box is not None:
@@ -2133,16 +2518,23 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
                     npz_kpts_score.append(np.full((17,), np.nan, dtype=np.float32))
                     npz_crop_kpts.append(np.full((17, 2), np.nan, dtype=np.float32))
 
+                if flip_consistency is not None:
+                    fc_arr = np.asarray(flip_consistency, dtype=np.float32).reshape(-1)
+                    if fc_arr.shape[0] == 17:
+                        npz_flip_consistency.append(fc_arr)
+                    else:
+                        npz_flip_consistency.append(np.full((17,), np.nan, dtype=np.float32))
+                else:
+                    npz_flip_consistency.append(np.full((17,), np.nan, dtype=np.float32))
+
                 frame_data = {
                     "frame": idx,
                     "time_seconds": idx / effective_capture_fps,
                     "persons": [],
                 }
                 if restored_keypoints is not None:
-                    person = {
-                        "person_id": target_stable_id,
-                    }
-                    for kp_index, name in enumerate(COCO_KEYPOINTS):
+                    person = {}
+                    for kp_index, name in enumerate(COCO_KEYPOINTS_EN):
                         x, y = restored_keypoints[kp_index]
                         person[name] = {
                             "x": x,
@@ -2211,6 +2603,7 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
                         continue
 
                     pose_results = [((None, None), None) for _ in buffered]
+                    flip_results: list[np.ndarray | None] = [None for _ in buffered]
                     if valid_positions:
                         pose_call_count += len(valid_positions)
                         batch_items = [
@@ -2223,12 +2616,19 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
                                     oom_occurred = False
                                     try:
                                         fixed_bs = effective_pose_batch
-                                        return estimator.infer_batch(
+                                        chunk_out = estimator.infer_batch(
                                             items_chunk,
                                             fixed_batch_size=fixed_bs,
                                             batch_buffer=batch_buffer,
                                             return_crop=True,
                                         )
+                                        chunk_flips = list(
+                                            getattr(estimator, "last_batch_flip_consistency_px", None)
+                                            or [None] * len(items_chunk)
+                                        )
+                                        if len(chunk_flips) < len(items_chunk):
+                                            chunk_flips.extend([None] * (len(items_chunk) - len(chunk_flips)))
+                                        return chunk_out, chunk_flips[: len(items_chunk)]
                                     except Exception as exc:
                                         if not is_cuda_oom_error(exc):
                                             raise
@@ -2243,27 +2643,36 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
                                         )
                                         effective_pose_batch = next_batch
                                         out = []
+                                        out_flips = []
                                         for start in range(0, len(items_chunk), next_batch):
-                                            out.extend(_run_pose_chunk(items_chunk[start : start + next_batch]))
-                                        return out
-                                return [
-                                    estimator.infer_single(frm, box, return_crop=True)
-                                    for frm, box in items_chunk
-                                ]
+                                            c_out, c_flips = _run_pose_chunk(items_chunk[start : start + next_batch])
+                                            out.extend(c_out)
+                                            out_flips.extend(c_flips)
+                                        return out, out_flips
+                                single_out = []
+                                single_flips = []
+                                for frm, box in items_chunk:
+                                    single_out.append(estimator.infer_single(frm, box, return_crop=True))
+                                    fl = getattr(estimator, "last_batch_flip_consistency_px", None)
+                                    single_flips.append(fl[0] if fl else None)
+                                return single_out, single_flips
 
-                            inferred = _run_pose_chunk(batch_items)
+                            inferred, inferred_flips = _run_pose_chunk(batch_items)
                         else:
-                            inferred = [
-                                estimator.infer_single(frm, box, return_crop=True)
-                                for frm, box in batch_items
-                            ]
-                        for pos, pose_with_crop in zip(valid_positions, inferred):
+                            inferred = []
+                            inferred_flips = []
+                            for frm, box in batch_items:
+                                inferred.append(estimator.infer_single(frm, box, return_crop=True))
+                                fl = getattr(estimator, "last_batch_flip_consistency_px", None)
+                                inferred_flips.append(fl[0] if fl else None)
+                        for pos, pose_with_crop, flip_err in zip(valid_positions, inferred, inferred_flips):
                             pose_results[pos] = pose_with_crop
+                            flip_results[pos] = flip_err
 
                     for (idx, frame, target_box), (
                         (restored_keypoints, pose_scores),
                         crop_info,
-                    ) in zip(buffered, pose_results):
+                    ), flip_err in zip(buffered, pose_results, flip_results):
                         _emit_pose_frame(
                             idx,
                             frame,
@@ -2271,6 +2680,7 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
                             restored_keypoints,
                             pose_scores,
                             crop_info,
+                            flip_err,
                         )
             except BaseException:
                 aborted = True
@@ -2307,57 +2717,150 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
         if model_cache is None:
             estimator.close()
 
-    # Finalize NPZ + JSON + TXT metadata aligned strictly to actual frame count T = frame_count
+    # Finalize NPZ v2.0 + JSON + summary TXT aligned strictly to actual frame count T = frame_count
     actual_t = frame_count
     frame_indices_arr = np.arange(actual_t, dtype=np.int32)
     timestamps_arr = frame_indices_arr.astype(np.float64) / float(effective_capture_fps)
-    np.savez_compressed(
-        output_npz,
-        frame_indices=frame_indices_arr,
-        timestamps_sec=timestamps_arr,
-        keypoints_xy=(
-            np.stack(npz_kpts_xy[:actual_t], axis=0).astype(np.float32)
-            if actual_t > 0
-            else np.empty((0, 17, 2), dtype=np.float32)
-        ),
-        keypoints_score=(
-            np.stack(npz_kpts_score[:actual_t], axis=0).astype(np.float32)
-            if actual_t > 0
-            else np.empty((0, 17), dtype=np.float32)
-        ),
-        target_boxes=(
-            np.asarray(npz_target_boxes[:actual_t], dtype=np.float32)
-            if actual_t > 0
-            else np.empty((0, 4), dtype=np.float32)
-        ),
-        box_state=(
-            np.asarray(npz_box_states[:actual_t], dtype=np.int8)
-            if actual_t > 0
-            else np.empty((0,), dtype=np.int8)
-        ),
-        crop_centers=(
-            np.asarray(npz_crop_centers[:actual_t], dtype=np.float32)
-            if actual_t > 0
-            else np.empty((0, 2), dtype=np.float32)
-        ),
-        crop_scales=(
-            np.asarray(npz_crop_scales[:actual_t], dtype=np.float32)
-            if actual_t > 0
-            else np.empty((0, 2), dtype=np.float32)
-        ),
-        crop_size=np.asarray([crop_w, crop_h], dtype=np.int32),
-        crop_keypoints_xy=(
-            np.stack(npz_crop_kpts[:actual_t], axis=0).astype(np.float32)
-            if actual_t > 0
-            else np.empty((0, 17, 2), dtype=np.float32)
-        ),
+
+    raw_pts_ms = vfr_info.get("frame_timestamps_ms") or []
+    pts_sec_arr = np.full((actual_t,), np.nan, dtype=np.float64)
+    for t in range(min(actual_t, len(raw_pts_ms))):
+        try:
+            ms_val = float(raw_pts_ms[t])
+            if math.isfinite(ms_val) and ms_val >= 0.0:
+                pts_sec_arr[t] = ms_val / 1000.0
+        except (TypeError, ValueError):
+            pass
+
+    kpts_xy_arr = (
+        np.stack(npz_kpts_xy[:actual_t], axis=0).astype(np.float32)
+        if actual_t > 0
+        else np.empty((0, 17, 2), dtype=np.float32)
+    )
+    kpts_score_arr = (
+        np.stack(npz_kpts_score[:actual_t], axis=0).astype(np.float32)
+        if actual_t > 0
+        else np.empty((0, 17), dtype=np.float32)
+    )
+    target_boxes_arr = (
+        np.asarray(npz_target_boxes[:actual_t], dtype=np.float32)
+        if actual_t > 0
+        else np.empty((0, 4), dtype=np.float32)
+    )
+    box_state_arr = (
+        np.asarray(npz_box_states[:actual_t], dtype=np.int8)
+        if actual_t > 0
+        else np.empty((0,), dtype=np.int8)
+    )
+    crop_centers_arr = (
+        np.asarray(npz_crop_centers[:actual_t], dtype=np.float32)
+        if actual_t > 0
+        else np.empty((0, 2), dtype=np.float32)
+    )
+    crop_scales_arr = (
+        np.asarray(npz_crop_scales[:actual_t], dtype=np.float32)
+        if actual_t > 0
+        else np.empty((0, 2), dtype=np.float32)
+    )
+    crop_kpts_arr = (
+        np.stack(npz_crop_kpts[:actual_t], axis=0).astype(np.float32)
+        if actual_t > 0
+        else np.empty((0, 17, 2), dtype=np.float32)
+    )
+    flip_consistency_arr = (
+        np.stack(npz_flip_consistency[:actual_t], axis=0).astype(np.float32)
+        if actual_t > 0
+        else np.empty((0, 17), dtype=np.float32)
     )
 
+    det_arrays = build_detection_arrays(frame_detections, target_stable_id, actual_t)
+    crop_overlap_arr = compute_crop_other_overlap(
+        crop_centers_arr,
+        crop_scales_arr,
+        det_arrays["all_person_boxes"],
+        det_arrays["all_person_frame_offsets"],
+        det_arrays["target_det_index"],
+        actual_t,
+    )
+    keypoint_jump_arr, quality_flags_arr, quality_summary = compute_temporal_quality_metrics(
+        kpts_xy_arr,
+        kpts_score_arr,
+        target_boxes_arr,
+        box_state_arr,
+        flip_consistency_arr,
+        crop_overlap_arr,
+        float(KEYPOINT_THRESHOLD),
+    )
+
+    output_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        output_npz,
+        schema_version=np.array(OUTPUT_SCHEMA_VERSION),
+        coordinate_convention=np.array(COORDINATE_CONVENTION),
+        frame_indices=frame_indices_arr,
+        timestamps_sec=timestamps_arr,
+        pts_sec=pts_sec_arr,
+        keypoints_xy=kpts_xy_arr,
+        keypoints_score=kpts_score_arr,
+        crop_keypoints_xy=crop_kpts_arr,
+        target_boxes=target_boxes_arr,
+        target_box_score=det_arrays["target_box_score"],
+        box_state=box_state_arr,
+        crop_centers=crop_centers_arr,
+        crop_scales=crop_scales_arr,
+        crop_size=np.asarray([crop_w, crop_h], dtype=np.int32),
+        all_person_boxes=det_arrays["all_person_boxes"],
+        all_person_scores=det_arrays["all_person_scores"],
+        all_person_frame_offsets=det_arrays["all_person_frame_offsets"],
+        target_det_index=det_arrays["target_det_index"],
+        other_person_count=det_arrays["other_person_count"],
+        crop_overlap_other_iou=crop_overlap_arr,
+        flip_consistency_px=flip_consistency_arr,
+        keypoint_jump_px=keypoint_jump_arr,
+        frame_quality_flags=quality_flags_arr,
+    )
+
+    source_sha256 = compute_file_sha256(input_video)
+
+    def _rel_output_str(p: Path) -> str:
+        try:
+            return p.relative_to(output_directory).as_posix()
+        except ValueError:
+            return p.name
+
+    pose_meta_info: dict = {
+        "engine": pose_engine,
+        "display_name": pose_display_name,
+        "crop_size": [int(crop_w), int(crop_h)],
+        "keypoint_threshold": float(KEYPOINT_THRESHOLD),
+        "keypoint_names": list(COCO_KEYPOINTS_EN),
+        "keypoint_names_ja": list(COCO_KEYPOINTS),
+        "skeleton_edges": [list(edge) for edge in COCO_SKELETON_EDGES],
+        "flip_pairs": [list(pair) for pair in COCO_FLIP_PAIRS],
+        "coordinate_convention": COORDINATE_CONVENTION,
+    }
+    if pose_engine == "vitpose":
+        pose_meta_info.update({
+            "model": str(globals().get("VITPOSE_MODEL", "h")),
+            "input_size": str(globals().get("VITPOSE_INPUT_SIZE", "256x192")),
+            "precision": str(globals().get("VITPOSE_PRECISION", "fp16")),
+            "flip_test": bool(globals().get("VITPOSE_FLIP_TEST", True)),
+            "batch_size": int(globals().get("VITPOSE_BATCH_SIZE", 4)),
+        })
+    else:
+        pose_meta_info.update({
+            "model": str(globals().get("RTMLIB_POSE_MODEL", "x")),
+            "input_size": str(globals().get("RTMLIB_POSE_INPUT_SIZE", "384x288")),
+            "backend": str(globals().get("BACKEND", "onnxruntime")),
+            "batch_size": int(globals().get("RTMPOSE_BATCH_SIZE", 1)),
+        })
+
     metadata_json_payload = {
-        "schema_version": "1.0",
+        "schema_version": OUTPUT_SCHEMA_VERSION,
         "video": {
             "source_path": str(input_video.resolve()),
             "video_name": input_video.name,
+            "source_sha256": source_sha256,
             "width": int(width),
             "height": int(height),
             "actual_frame_count": int(actual_t),
@@ -2368,6 +2871,13 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
             "is_vfr": bool(is_vfr),
             "duration_seconds": float(actual_t / effective_capture_fps if effective_capture_fps > 0 else 0.0),
         },
+        "tags": {
+            "subject_id": "",
+            "camera_id": "",
+            "session_id": "",
+            "source_parent_folder": input_video.parent.name,
+            "notes": "",
+        },
         "ai": {
             "person_detector": {
                 "model": str(YOLO_MODEL),
@@ -2376,24 +2886,43 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
                 "confidence": float(YOLO_CONFIDENCE),
                 "iou": float(YOLO_IOU),
                 "classes": [int(c) for c in YOLO_CLASSES],
+                "batch_size": int(globals().get("YOLO_BATCH_SIZE", 1)),
             },
-            "pose_estimator": {
-                "engine": pose_engine,
-                "display_name": pose_display_name,
-                "crop_size": [int(crop_w), int(crop_h)],
-                "keypoint_threshold": float(KEYPOINT_THRESHOLD),
-                "keypoint_names": list(COCO_KEYPOINTS),
+            "pose_estimator": pose_meta_info,
+            "tracking": {
+                "target_selection_min_frames": int(globals().get("TARGET_SELECTION_MIN_FRAMES", 15)),
+                "target_selection_coverage_weight": float(globals().get("TARGET_SELECTION_COVERAGE_WEIGHT", 0.5)),
+                "target_box_fill_max_frames": int(globals().get("TARGET_BOX_FILL_MAX_FRAMES", 60)),
+                "track_max_missed_frames": int(globals().get("TRACK_MAX_MISSED_FRAMES", 8)),
+                "track_match_threshold": float(globals().get("TRACK_MATCH_THRESHOLD", 2.0)),
+                "track_velocity_smoothing": float(globals().get("TRACK_VELOCITY_SMOOTHING", 0.35)),
+                "track_raw_id_bonus": float(globals().get("TRACK_RAW_ID_BONUS", 2.0)),
+                "track_predicted_box_weight": float(globals().get("TRACK_PREDICTED_BOX_WEIGHT", 0.35)),
+                "track_prediction_max_frames": int(globals().get("TRACK_PREDICTION_MAX_FRAMES", 2)),
             },
-            "target_stable_id": target_stable_id,
+            "visualization": {
+                "skeleton_line_width": int(globals().get("SKELETON_LINE_WIDTH", 2)),
+                "keypoint_radius": int(globals().get("KEYPOINT_RADIUS", 4)),
+                "label_font_scale": float(globals().get("LABEL_FONT_SCALE", 1.0)),
+            },
         },
+        "execution": {
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "execution_target": "local",
+            "device": str(DEVICE),
+            "yolo_elapsed_sec": round(float(yolo_elapsed_seconds), 3),
+            "pose_elapsed_sec": round(float(pose_elapsed_seconds), 3),
+        },
+        "quality_flag_definitions": dict(QUALITY_FLAG_DEFINITIONS),
+        "quality_summary": quality_summary,
         "outputs": {
-            "video": output_video.name,
-            "crop_video": output_crop_video.name,
-            "crop_skeleton_video": output_crop_skeleton_video.name,
-            "csv": output_csv.name,
-            "metadata_txt": output_metadata.name,
-            "metadata_json": output_metadata_json.name,
-            "npz": output_npz.name,
+            "summary_txt": _rel_output_str(output_metadata),
+            "metadata_json": _rel_output_str(output_metadata_json),
+            "video": _rel_output_str(output_video),
+            "crop_video": _rel_output_str(output_crop_video),
+            "crop_skeleton_video": _rel_output_str(output_crop_skeleton_video),
+            "csv": _rel_output_str(output_csv),
+            "npz": _rel_output_str(output_npz),
         },
         "counts": {
             "target_boxes": int(target_box_count),
@@ -2401,6 +2930,7 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
             "pose_accepted": int(pose_success_count),
         },
     }
+    output_metadata_json.parent.mkdir(parents=True, exist_ok=True)
     output_metadata_json.write_text(
         json.dumps(metadata_json_payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -2419,7 +2949,9 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
         is_vfr=is_vfr,
         yolo_model=YOLO_MODEL,
         pose_engine_label=pose_display_name,
-        target_stable_id=target_stable_id,
+        source_sha256=source_sha256,
+        execution_target="local",
+        quality_summary=quality_summary,
     )
 
     print(f"Finished: {frame_count} frames")
@@ -2532,6 +3064,8 @@ def render_videos_from_data(
         label_font_scale = overlay["label_font_scale"]
         label_thickness = overlay["label_thickness"]
 
+        for video_out in (output_video, output_crop_video, output_crop_skeleton_video):
+            video_out.parent.mkdir(parents=True, exist_ok=True)
         writer, _ = open_mp4v_writer(output_video, playback_fps, width, height)
         if not writer.isOpened():
             raise RuntimeError(f"Could not create output video: {output_video.resolve()}")

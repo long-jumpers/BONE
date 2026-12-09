@@ -52,6 +52,27 @@ def sanitize_filename(name: str, default: str = "file.bin") -> str:
     return cleaned
 
 
+def sanitize_relative_output_path(path_value: str, default: str = "file.bin") -> str:
+    """Sanitize a client-provided relative output path (allowing safe subdirs like videos/, data/)."""
+    raw = str(path_value or "").replace("\\", "/").strip()
+    if not raw or raw.startswith("/") or ":" in raw.split("/", 1)[0]:
+        return default
+    parts = []
+    for segment in raw.split("/"):
+        seg = segment.strip()
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            return default
+        cleaned = _SAFE_FILENAME_STRIP_RE.sub("_", seg).strip()
+        if cleaned in ("", ".", ".."):
+            return default
+        parts.append(cleaned)
+    if not parts:
+        return default
+    return "/".join(parts)
+
+
 @dataclass
 class ColabJobRecord:
     """Runtime record for one inference job submitted to the Colab server."""
@@ -285,7 +306,7 @@ class ColabWorkerHost:
 
         default_out = gui.output_names(job_output_dir)
         for out_key, default_name in default_out.items():
-            clean_settings[out_key] = sanitize_filename(
+            clean_settings[out_key] = sanitize_relative_output_path(
                 str(clean_settings.get(out_key) or default_name),
                 default=default_name,
             )
@@ -642,12 +663,13 @@ class ColabWorkerHost:
         tmp_zip = record.root_dir / f".result.{uuid.uuid4().hex[:8]}.zip.tmp"
         try:
             with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as zf:
-                for file_path in sorted(record.output_dir.iterdir()):
+                for file_path in sorted(record.output_dir.rglob("*")):
                     if not file_path.is_file():
                         continue
                     if file_path.suffix.lower() not in allowed_suffixes:
                         continue
-                    zf.write(file_path, arcname=file_path.name)
+                    rel_arcname = file_path.relative_to(record.output_dir).as_posix()
+                    zf.write(file_path, arcname=rel_arcname)
             os.replace(tmp_zip, zip_path)
         finally:
             if tmp_zip.exists():

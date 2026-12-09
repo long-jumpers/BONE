@@ -182,13 +182,13 @@ export const AddReservationView: React.FC<AddReservationViewProps> = ({
   };
 
   const outputPreviewRows: Array<{ label: string; value: string }> = [
+    { label: '要約レポート(TXT)', value: previewNames.OUTPUT_METADATA_NAME || '自動生成' },
+    { label: 'メタデータ(JSON)', value: previewNames.OUTPUT_METADATA_JSON_NAME || '自動生成' },
     { label: '骨格動画', value: previewNames.OUTPUT_VIDEO_NAME || '自動生成' },
     { label: '骨格なしcrop動画', value: previewNames.OUTPUT_CROP_VIDEO_NAME || '自動生成' },
     { label: '骨格ありcrop動画', value: previewNames.OUTPUT_CROP_SKELETON_VIDEO_NAME || '自動生成' },
     { label: 'CSVデータ', value: previewNames.OUTPUT_CSV_NAME || '自動生成' },
     { label: 'NPZデータ', value: previewNames.OUTPUT_NPZ_NAME || '自動生成' },
-    { label: 'メタデータ(TXT)', value: previewNames.OUTPUT_METADATA_NAME || '自動生成' },
-    { label: 'メタデータ(JSON)', value: previewNames.OUTPUT_METADATA_JSON_NAME || '自動生成' },
   ];
 
   return (

@@ -707,6 +707,8 @@ class ViTPoseEstimator(BasePoseEstimator):
         self._precision = norm_precision if norm_precision in ("fp16", "fp32") else "fp16"
         self._use_fp16 = self._is_cuda and self._precision == "fp16"
         self._flip_test = bool(flip_test)
+        self._last_forward_flip_consistency_px: Optional[np.ndarray] = None
+        self.last_batch_flip_consistency_px: list[Optional[np.ndarray]] = []
         self._dataset_index_value = int(self._asset.get("dataset_index", 0))
         self._model: Any = None
         self._ort_session: Any = None
@@ -910,6 +912,25 @@ class ViTPoseEstimator(BasePoseEstimator):
             return safe_max
         return requested
 
+    @staticmethod
+    def compute_heatmap_flip_consistency_px(
+        orig_heatmaps: np.ndarray,
+        flip_heatmaps: np.ndarray,
+        crop_size: tuple[int, int],
+    ) -> np.ndarray:
+        """Compute per-keypoint Euclidean discrepancy (in crop pixels) between original and flipped heatmaps."""
+        b, k, hm_h, hm_w = orig_heatmaps.shape
+        crop_w, crop_h = int(crop_size[0]), int(crop_size[1])
+        idx_orig = np.argmax(orig_heatmaps.reshape(b, k, -1), axis=-1)
+        idx_flip = np.argmax(flip_heatmaps.reshape(b, k, -1), axis=-1)
+        ox = (idx_orig % hm_w).astype(np.float32)
+        oy = (idx_orig // hm_w).astype(np.float32)
+        fx = (idx_flip % hm_w).astype(np.float32)
+        fy = (idx_flip // hm_w).astype(np.float32)
+        sx = float(max(crop_w - 1, 1)) / float(max(hm_w - 1, 1))
+        sy = float(max(crop_h - 1, 1)) / float(max(hm_h - 1, 1))
+        return np.hypot((ox - fx) * sx, (oy - fy) * sy).astype(np.float32)
+
     def _forward_heatmaps_ort(self, feed_np: np.ndarray) -> np.ndarray:
         """Run ViTPose++ ONNX Runtime session (with optional Flip Test TTA) and return FP32 heatmaps."""
         session = self._ort_session
@@ -920,7 +941,7 @@ class ViTPoseEstimator(BasePoseEstimator):
         target_dtype = np.float16 if "float16" in expected_type else np.float32
         feed_input = np.ascontiguousarray(feed_np, dtype=target_dtype)
 
-        heatmaps = np.asarray(
+        orig_heatmaps = np.asarray(
             session.run([output_name], {input_name: feed_input})[0],
             dtype=np.float32,
         )
@@ -931,7 +952,15 @@ class ViTPoseEstimator(BasePoseEstimator):
                 dtype=np.float32,
             )
             flip_heatmaps = flip_heatmaps[:, list(COCO_FLIP_INDEX), :, ::-1]
-            heatmaps = np.float32(0.5) * (heatmaps + flip_heatmaps)
+            self._last_forward_flip_consistency_px = self.compute_heatmap_flip_consistency_px(
+                orig_heatmaps,
+                flip_heatmaps,
+                self.model_input_size,
+            )
+            heatmaps = np.float32(0.5) * (orig_heatmaps + flip_heatmaps)
+        else:
+            self._last_forward_flip_consistency_px = None
+            heatmaps = orig_heatmaps
         return heatmaps
 
     def _forward_heatmaps(self, pixel_tensor: Any) -> Any:
@@ -954,7 +983,7 @@ class ViTPoseEstimator(BasePoseEstimator):
         with torch.inference_mode():
             with amp_ctx:
                 outputs = self._model(pixel_values=pixel_tensor, dataset_index=dataset_idx)
-                heatmaps = outputs.heatmaps.float()
+                orig_heatmaps = outputs.heatmaps.float()
                 if self._flip_test:
                     flipped_inputs = torch.flip(pixel_tensor, dims=[-1])
                     flip_outputs = self._model(
@@ -963,7 +992,15 @@ class ViTPoseEstimator(BasePoseEstimator):
                     )
                     flip_heatmaps = torch.flip(flip_outputs.heatmaps.float(), dims=[-1])
                     flip_heatmaps = flip_heatmaps[:, list(COCO_FLIP_INDEX), :, :]
-                    heatmaps = 0.5 * (heatmaps + flip_heatmaps)
+                    self._last_forward_flip_consistency_px = self.compute_heatmap_flip_consistency_px(
+                        orig_heatmaps.detach().cpu().numpy(),
+                        flip_heatmaps.detach().cpu().numpy(),
+                        self.model_input_size,
+                    )
+                    heatmaps = 0.5 * (orig_heatmaps + flip_heatmaps)
+                else:
+                    self._last_forward_flip_consistency_px = None
+                    heatmaps = orig_heatmaps
         return heatmaps
 
     def infer_single(
@@ -1030,6 +1067,7 @@ class ViTPoseEstimator(BasePoseEstimator):
 
         valid_count = len(valid_metas)
         if valid_count == 0:
+            self.last_batch_flip_consistency_px = [None for _ in batch_items]
             empty_item = ((None, None), None) if return_crop else (None, None)
             return [empty_item for _ in batch_items]
 
@@ -1045,6 +1083,11 @@ class ViTPoseEstimator(BasePoseEstimator):
             heatmaps_np = self._forward_heatmaps_ort(feed_np)
             if run_count > valid_count:
                 heatmaps_np = heatmaps_np[:valid_count]
+            flip_consistency_valid = (
+                self._last_forward_flip_consistency_px[:valid_count]
+                if self._last_forward_flip_consistency_px is not None
+                else None
+            )
         else:
             import torch
 
@@ -1052,16 +1095,23 @@ class ViTPoseEstimator(BasePoseEstimator):
             pixel_tensor = torch.from_numpy(feed_np).to(self._device, non_blocking=self._is_cuda)
             heatmaps_tensor = self._forward_heatmaps(pixel_tensor)
             heatmaps_np = heatmaps_tensor.detach().float().cpu().numpy()
+            flip_consistency_valid = (
+                self._last_forward_flip_consistency_px[:valid_count]
+                if self._last_forward_flip_consistency_px is not None
+                else None
+            )
 
         centers_np = np.asarray([m[0] for m in valid_metas], dtype=np.float32)
         scales_np = np.asarray([m[1] for m in valid_metas], dtype=np.float32)
         coords_np, scores_np = decode_heatmaps_udp(heatmaps_np, centers_np, scales_np)
 
         results: list[Any] = []
+        flip_results: list[Optional[np.ndarray]] = []
         valid_idx = 0
         for meta in prepared:
             if meta is None:
                 results.append(((None, None), None) if return_crop else (None, None))
+                flip_results.append(None)
                 continue
             kpts_list = [(float(pt[0]), float(pt[1])) for pt in coords_np[valid_idx]]
             scs_arr = scores_np[valid_idx]
@@ -1070,7 +1120,12 @@ class ViTPoseEstimator(BasePoseEstimator):
                 results.append((pose_pair, meta[2]))
             else:
                 results.append(pose_pair)
+            if flip_consistency_valid is not None:
+                flip_results.append(flip_consistency_valid[valid_idx].astype(np.float32))
+            else:
+                flip_results.append(None)
             valid_idx += 1
+        self.last_batch_flip_consistency_px = flip_results
         return results
 
     def render_pose_on_crop(

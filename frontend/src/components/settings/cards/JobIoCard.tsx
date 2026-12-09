@@ -80,13 +80,13 @@ export const JobIoCard: React.FC<JobIoCardProps> = ({
         <span className="font-medium text-[#111111] block font-sans text-xs mb-1">
           生成ファイル名プレビュー
         </span>
-        <div>骨格動画: {previewNames.OUTPUT_VIDEO_NAME || `${job.output_folder}.mp4`}</div>
-        <div>骨格なしcrop動画: {previewNames.OUTPUT_CROP_VIDEO_NAME || `${job.output_folder}-crop.mp4`}</div>
-        <div>骨格ありcrop動画: {previewNames.OUTPUT_CROP_SKELETON_VIDEO_NAME || `${job.output_folder}-crop-skeleton.mp4`}</div>
-        <div>CSVデータ: {previewNames.OUTPUT_CSV_NAME || `${job.output_folder}.csv`}</div>
-        <div>NPZデータ: {previewNames.OUTPUT_NPZ_NAME || `${job.output_folder}.npz`}</div>
-        <div>メタデータ(TXT): {previewNames.OUTPUT_METADATA_NAME || `${job.output_folder}_metadata.txt`}</div>
+        <div>要約レポート(TXT): {previewNames.OUTPUT_METADATA_NAME || `${job.output_folder}_summary.txt`}</div>
         <div>メタデータ(JSON): {previewNames.OUTPUT_METADATA_JSON_NAME || `${job.output_folder}_metadata.json`}</div>
+        <div>骨格動画: {previewNames.OUTPUT_VIDEO_NAME || `videos/${job.output_folder}_skeleton.mp4`}</div>
+        <div>骨格なしcrop動画: {previewNames.OUTPUT_CROP_VIDEO_NAME || `videos/${job.output_folder}_crop_raw.mp4`}</div>
+        <div>骨格ありcrop動画: {previewNames.OUTPUT_CROP_SKELETON_VIDEO_NAME || `videos/${job.output_folder}_crop_skeleton.mp4`}</div>
+        <div>CSVデータ: {previewNames.OUTPUT_CSV_NAME || `data/${job.output_folder}_keypoints.csv`}</div>
+        <div>NPZデータ: {previewNames.OUTPUT_NPZ_NAME || `data/${job.output_folder}_pose.npz`}</div>
       </div>
 
       {/* Failed Job Reset Checkbox */}
