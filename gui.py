@@ -19,6 +19,8 @@ import threading
 from pathlib import Path
 from time import perf_counter
 
+import cv2
+
 from pose_estimators import (
     BasePoseEstimator,
     RTMLIB_POSE_ASSETS,
@@ -1904,6 +1906,8 @@ class WorkerModelCache:
             self.release_pose()
 
     def get_or_load_yolo(self, yolo_model: str | Path):
+        from ultralytics import YOLO
+
         key = str(yolo_model)
         if self._yolo_detector is not None and self._yolo_key == key:
             _reset_and_offload_yolo(self._yolo_detector)
@@ -2024,6 +2028,8 @@ def run_yolo_pass(
     model_cache: WorkerModelCache | None = None,
     pose_device: str | None = None,
 ):
+    from ultralytics import YOLO
+
     capture = cv2.VideoCapture(str(input_video))
     if not capture.isOpened():
         raise RuntimeError(f"Could not open input video: {input_video.resolve()}")
@@ -2986,9 +2992,6 @@ def render_videos_from_data(
     """Render full, crop, and crop-skeleton MP4 videos from raw video + saved NPZ/metadata."""
     import numpy as np
 
-    if "cv2" not in globals():
-        globals()["cv2"] = importlib.import_module("cv2")
-
     in_path = Path(input_video)
     out_dir = Path(output_directory)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3240,10 +3243,6 @@ def _init_worker_environment() -> None:
             except (ValueError, OSError):
                 pass
 
-    if "cv2" not in globals():
-        globals()["cv2"] = importlib.import_module("cv2")
-    if "YOLO" not in globals():
-        globals()["YOLO"] = importlib.import_module("ultralytics").YOLO
     if "draw_skeleton" not in globals():
         try:
             rtmlib = importlib.import_module("rtmlib")
@@ -3281,10 +3280,6 @@ def _apply_worker_config(config_path: Path) -> None:
         globals()[key] = value
     globals()["OUTPUT_MODE"] = normalize_output_mode(raw_output_mode)
 
-    if "cv2" not in globals():
-        globals()["cv2"] = importlib.import_module("cv2")
-    if "YOLO" not in globals():
-        globals()["YOLO"] = importlib.import_module("ultralytics").YOLO
     if normalize_pose_engine(globals().get("POSE_ENGINE")) == "rtmpose":
         if "RTMPose" not in globals() or "draw_skeleton" not in globals():
             rtmlib = importlib.import_module("rtmlib")
