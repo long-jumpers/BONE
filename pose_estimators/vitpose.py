@@ -40,7 +40,8 @@ VITPOSE_ASSETS: dict[str, dict[str, dict[str, Any]]] = {
             "input_size": (192, 256),
             "dataset_index": 0,
             "vram_weights_gb": 0.2,
-            "vram_per_sample_gb": 0.04,
+            "vram_per_sample_gb": 0.025,
+            "vram_per_sample_onnx_gb": 0.012,
             "label": "ViTPose++-S (Small)",
         },
     },
@@ -50,7 +51,8 @@ VITPOSE_ASSETS: dict[str, dict[str, dict[str, Any]]] = {
             "input_size": (192, 256),
             "dataset_index": 0,
             "vram_weights_gb": 0.4,
-            "vram_per_sample_gb": 0.06,
+            "vram_per_sample_gb": 0.035,
+            "vram_per_sample_onnx_gb": 0.016,
             "label": "ViTPose++-B (Base)",
         },
     },
@@ -60,7 +62,8 @@ VITPOSE_ASSETS: dict[str, dict[str, dict[str, Any]]] = {
             "input_size": (192, 256),
             "dataset_index": 0,
             "vram_weights_gb": 0.9,
-            "vram_per_sample_gb": 0.11,
+            "vram_per_sample_gb": 0.055,
+            "vram_per_sample_onnx_gb": 0.022,
             "label": "ViTPose++-L (Large)",
         },
     },
@@ -70,7 +73,8 @@ VITPOSE_ASSETS: dict[str, dict[str, dict[str, Any]]] = {
             "input_size": (192, 256),
             "dataset_index": 0,
             "vram_weights_gb": 1.6,
-            "vram_per_sample_gb": 0.18,
+            "vram_per_sample_gb": 0.085,
+            "vram_per_sample_onnx_gb": 0.028,
             "label": "ViTPose++-H (Huge)",
         },
     },
@@ -897,12 +901,20 @@ class ViTPoseEstimator(BasePoseEstimator):
         if mem_info is None:
             return requested
         free_gb, _ = mem_info
-        # Leave safe headroom for CUDA allocator / context and output video writers.
-        usable_gb = max(0.25, (free_gb - 1.0) * 0.75)
-        per_sample_gb = float(self._asset.get("vram_per_sample_gb", 0.15))
+        # Leave modest headroom for CUDA allocator/context (tighter on Linux/Colab without WDDM swap).
+        is_windows = os.name == "nt"
+        usable_gb = (
+            max(0.35, free_gb * 0.88 - 0.35)
+            if is_windows
+            else max(0.35, free_gb * 0.92 - 0.30)
+        )
+        if self._ort_session is not None:
+            per_sample_gb = float(self._asset.get("vram_per_sample_onnx_gb", 0.028))
+        else:
+            per_sample_gb = float(self._asset.get("vram_per_sample_gb", 0.085))
         if not self._use_fp16:
-            per_sample_gb *= 2.0
-        safe_max = max(1, int(usable_gb / max(per_sample_gb, 0.02)))
+            per_sample_gb *= 1.8
+        safe_max = max(1, int(usable_gb / max(per_sample_gb, 0.005)))
         if requested > safe_max:
             print(
                 f"ViTPose++: VRAM空き容量 {free_gb:.1f}GB に合わせて"
