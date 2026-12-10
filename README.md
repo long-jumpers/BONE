@@ -350,7 +350,7 @@ python -m pip install -r requirements.txt
 | `VITPOSE_INPUT_SIZE` | 解像度 | `256x192` | `256x192`（Classic デコーダ・UDP 後処理固定） |
 | `VITPOSE_PRECISION` | 計算精度 (CUDA) | `fp16` | `fp16`（半精度・高速）/ `fp32`（単精度）。座標復号は常に FP32 実行 |
 | `VITPOSE_FLIP_TEST` | Flip Test（左右反転 TTA） | `true` (`ON`) | 反転ヒートマップ平均化で精度向上。ON 時は反転一致度（`flip_consistency_px`）も自動記録 |
-| `VITPOSE_BATCH_SIZE` | ViTPose++ バッチサイズ | `4` | `1`〜`64` |
+| `VITPOSE_BATCH_SIZE` | ViTPose++ バッチサイズ | `4` | `1`〜`256`（ローカル 16〜32、Colab L4/A100 等では 64〜256 も指定可。空き VRAM に応じて自動調整） |
 | `KEYPOINT_THRESHOLD` | 関節スコアしきい値 | `0.45` | RTMPose 側と共通キー |
 
 ### タブ2：トラッキング・重み設定

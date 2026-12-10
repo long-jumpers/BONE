@@ -36,7 +36,12 @@ from pose_estimators import (
     resolve_vitpose_selection,
     validate_pose_settings,
 )
-from pose_estimators.base import COCO_SKELETON_EDGES, get_udp_warp_matrix
+from pose_estimators.base import (
+    COCO_SKELETON_EDGES,
+    bbox_xyxy2cs,
+    fix_aspect_ratio_scale,
+    get_udp_warp_matrix,
+)
 from pose_estimators.factory import normalize_pose_engine
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -736,7 +741,13 @@ def _get_cuda_free_total_gb(device: str) -> tuple[float, float] | None:
 
 
 def configure_cuda_memory_fraction(device: str) -> float | None:
-    """Cap PyTorch CUDA allocations to physical free VRAM so Windows WDDM fails fast instead of swapping."""
+    """Cap PyTorch CUDA allocations to physical free VRAM on Windows to prevent WDDM swap hangs.
+
+    On Linux (including Google Colab T4/L4/A100), native CUDA OOM already fails fast without
+    WDDM shared-RAM swapping, so no artificial 10% fraction cap is imposed.
+    """
+    if os.name != "nt":
+        return None
     idx = _cuda_device_index(device)
     if idx is None:
         return None
@@ -749,8 +760,8 @@ def configure_cuda_memory_fraction(device: str) -> float | None:
         reserved_b = torch.cuda.memory_reserved(idx)
         if total_b <= 0:
             return None
-        budget_b = reserved_b + free_b * 0.90
-        frac = min(0.95, max(0.25, budget_b / total_b))
+        budget_b = reserved_b + free_b * 0.94
+        frac = min(0.96, max(0.25, budget_b / total_b))
         torch.cuda.set_per_process_memory_fraction(frac, idx)
         return frac
     except Exception:
@@ -771,17 +782,23 @@ def cap_yolo_batch_by_vram(
     model_name: str,
     imgsz: int,
 ) -> int:
-    """Cap YOLO batch size conservatively from remaining free VRAM to prevent WDDM swap hangs."""
+    """Cap YOLO batch size from remaining free VRAM using empirical FP16 CUDA measurements."""
     if requested <= 1:
         return requested
     mem_info = _get_cuda_free_total_gb(device)
     if mem_info is None:
         return requested
     free_gb, _ = mem_info
-    usable_gb = max(0.4, free_gb * 0.85 - 0.4)
+    is_windows = os.name == "nt"
+    usable_gb = (
+        max(0.4, free_gb * 0.90 - 0.35)
+        if is_windows
+        else max(0.4, free_gb * 0.94 - 0.25)
+    )
     model_factor = _yolo_model_vram_factor(model_name)
     pixel_factor = (max(int(imgsz), 320) / 640.0) ** 2
-    est_gb_per_frame = 0.070 * model_factor * pixel_factor
+    half_factor = 0.65 if str(device).strip().lower().startswith("cuda") else 1.0
+    est_gb_per_frame = 0.070 * model_factor * pixel_factor * half_factor
     max_safe = max(1, int(usable_gb / max(est_gb_per_frame, 1e-4)))
     if requested > max_safe:
         print(
@@ -846,19 +863,77 @@ def _cap_max_buffered_by_ram(
     width: int,
     height: int,
     avail_bytes: int | None = None,
+    *,
+    data_only: bool = False,
+    crop_size: tuple[int, int] = (192, 256),
 ) -> int:
-    """Cap full-frame RAM buffer count safely under low-RAM runtimes (e.g., Colab 12.7 GB)."""
+    """Cap RAM frame buffer count safely under low-RAM runtimes (e.g., Colab 12.7 GB)."""
     default_cap = max(1, int(default_max_buffered))
     if avail_bytes is None:
         avail_bytes = _get_available_system_ram_bytes()
     if avail_bytes is None or avail_bytes <= 0:
         return default_cap
 
-    frame_bytes = max(1, int(width) * int(height) * 3)
+    full_frame_bytes = max(1, int(width) * int(height) * 3)
+    if data_only:
+        # In data_only mode, only the person ROI sub-image is buffered instead of the full frame.
+        crop_bytes = max(1, int(crop_size[0]) * int(crop_size[1]) * 3)
+        frame_bytes = max(crop_bytes, full_frame_bytes // 8)
+    else:
+        frame_bytes = full_frame_bytes
     budget_bytes = int(avail_bytes * 0.35)
     min_floor = max(1, min(int(effective_pose_batch), 8))
     ram_safe_frames = max(min_floor, budget_bytes // frame_bytes)
     return min(default_cap, ram_safe_frames)
+
+
+def _resolve_reader_queue_depth(
+    effective_batch: int,
+    width: int,
+    height: int,
+    *,
+    max_cap: int = 256,
+    avail_bytes: int | None = None,
+) -> int:
+    """Compute RAM-safe AsyncFrameReader prefetch depth scaling with batch size up to max_cap."""
+    desired = max(8, min(int(max_cap), int(effective_batch) + 16))
+    if avail_bytes is None:
+        avail_bytes = _get_available_system_ram_bytes()
+    if avail_bytes is None or avail_bytes <= 0:
+        return desired
+    frame_bytes = max(1, int(width) * int(height) * 3)
+    ram_safe = max(8, int(avail_bytes * 0.20) // frame_bytes)
+    return max(8, min(desired, ram_safe))
+
+
+def _extract_pose_roi(
+    frame,
+    target_box,
+    crop_size: tuple[int, int],
+):
+    """Slice a minimal copied ROI covering the full UDP affine warp region so full frames can be freed."""
+    height, width = frame.shape[:2]
+    clamped = clamped_target_box(target_box, width, height)
+    if clamped is None:
+        return None
+    crop_w, crop_h = int(crop_size[0]), int(crop_size[1])
+    center, scale = bbox_xyxy2cs(clamped, padding=1.25)
+    adj_scale = fix_aspect_ratio_scale(scale, crop_w / float(max(crop_h, 1)))
+    margin = 8
+    x1 = max(0, int(math.floor(min(clamped[0], float(center[0]) - float(adj_scale[0]) * 0.5))) - margin)
+    y1 = max(0, int(math.floor(min(clamped[1], float(center[1]) - float(adj_scale[1]) * 0.5))) - margin)
+    x2 = min(width, int(math.ceil(max(clamped[2], float(center[0]) + float(adj_scale[0]) * 0.5))) + margin)
+    y2 = min(height, int(math.ceil(max(clamped[3], float(center[1]) + float(adj_scale[1]) * 0.5))) + margin)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    roi_frame = frame[y1:y2, x1:x2].copy()
+    shifted_box = [
+        clamped[0] - x1,
+        clamped[1] - y1,
+        clamped[2] - x1,
+        clamped[3] - y1,
+    ]
+    return roi_frame, shifted_box, (float(x1), float(y1))
 
 
 def _compute_overlay_params(
@@ -2138,7 +2213,7 @@ def run_yolo_pass(
             results = [_track_single(single_frame)[0]]
             _emit_yolo_results(results)
 
-    queue_depth = max(8, min(48, effective_batch + 8))
+    queue_depth = _resolve_reader_queue_depth(effective_batch, width, height, max_cap=256)
     reader = AsyncFrameReader(capture, max_queue_size=queue_depth)
     preimport_thread = None
     if normalize_pose_engine(globals().get("POSE_ENGINE")) == "vitpose":
@@ -2398,9 +2473,12 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
             csv_writer = csv.DictWriter(csv_file, fieldnames=get_csv_fieldnames())
             csv_writer.writeheader()
 
+            pose_reader_depth = _resolve_reader_queue_depth(
+                effective_pose_batch, width, height, max_cap=256
+            )
             reader = AsyncFrameReader(
                 capture,
-                max_queue_size=max(8, min(48, effective_pose_batch + 8)),
+                max_queue_size=pose_reader_depth,
                 max_frames=len(target_boxes),
             )
             writer_queue_size = max(8, min(32, effective_pose_batch + 8))
@@ -2576,11 +2654,21 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
                     effective_pose_batch,
                     width,
                     height,
+                    data_only=not write_videos,
+                    crop_size=(crop_w, crop_h),
                 )
+                if effective_pose_batch > max_buffered:
+                    print(
+                        f"{phase_label}: 利用可能システムRAMに合わせてバッチサイズを "
+                        f"{effective_pose_batch} -> {max_buffered} に自動調整しました",
+                        flush=True,
+                    )
+                    effective_pose_batch = max_buffered
                 while next_read_idx < total_pose_frames and not eof:
                     _check_cancel_requested()
                     buffered = []
                     valid_positions = []
+                    roi_offsets: dict[int, tuple[float, float]] = {}
                     while (
                         next_read_idx < total_pose_frames
                         and len(valid_positions) < effective_pose_batch
@@ -2601,9 +2689,22 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
                             _emit_pose_frame(idx, frame, target_box, None, None, None)
                             continue
                         pos = len(buffered)
-                        buffered.append((idx, frame, target_box))
-                        if is_valid:
-                            valid_positions.append(pos)
+                        if not write_videos:
+                            if is_valid:
+                                roi_data = _extract_pose_roi(frame, target_box, (crop_w, crop_h))
+                                if roi_data is not None:
+                                    roi_frame, shifted_box, offset_xy = roi_data
+                                    buffered.append((idx, roi_frame, target_box, shifted_box))
+                                    roi_offsets[pos] = offset_xy
+                                    valid_positions.append(pos)
+                                else:
+                                    buffered.append((idx, None, target_box, None))
+                            else:
+                                buffered.append((idx, None, target_box, None))
+                        else:
+                            buffered.append((idx, frame, target_box, target_box))
+                            if is_valid:
+                                valid_positions.append(pos)
 
                     if not buffered:
                         continue
@@ -2613,7 +2714,7 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
                     if valid_positions:
                         pose_call_count += len(valid_positions)
                         batch_items = [
-                            (buffered[pos][1], buffered[pos][2]) for pos in valid_positions
+                            (buffered[pos][1], buffered[pos][3]) for pos in valid_positions
                         ]
                         if effective_pose_batch > 1:
                             def _run_pose_chunk(items_chunk):
@@ -2672,10 +2773,26 @@ def run_analysis(model_cache: WorkerModelCache | None = None) -> None:
                                 fl = getattr(estimator, "last_batch_flip_consistency_px", None)
                                 inferred_flips.append(fl[0] if fl else None)
                         for pos, pose_with_crop, flip_err in zip(valid_positions, inferred, inferred_flips):
+                            ox, oy = roi_offsets.get(pos, (0.0, 0.0))
+                            if ox != 0.0 or oy != 0.0:
+                                (kpts_local, scs_local), crop_local = pose_with_crop
+                                if kpts_local is not None:
+                                    kpts_local = [
+                                        (float(pt[0]) + ox, float(pt[1]) + oy)
+                                        for pt in kpts_local
+                                    ]
+                                if crop_local is not None:
+                                    c_bgr, c_center, c_scale = crop_local
+                                    c_center_shifted = np.array(
+                                        [float(c_center[0]) + ox, float(c_center[1]) + oy],
+                                        dtype=np.float32,
+                                    )
+                                    crop_local = (c_bgr, c_center_shifted, c_scale)
+                                pose_with_crop = ((kpts_local, scs_local), crop_local)
                             pose_results[pos] = pose_with_crop
                             flip_results[pos] = flip_err
 
-                    for (idx, frame, target_box), (
+                    for (idx, frame, target_box, _infer_box), (
                         (restored_keypoints, pose_scores),
                         crop_info,
                     ), flip_err in zip(buffered, pose_results, flip_results):

@@ -328,10 +328,10 @@ export const GeneralOutputTab: React.FC<GeneralOutputTabProps> = ({
           <div className="grid grid-cols-2 gap-4 mt-3">
             <SliderWithInput
               label="ViTPose++ バッチサイズ"
-              description="1〜64 の範囲で指定（推奨: 4〜8、高VRAM GPU / Colab利用時は拡大可。VRAM不足時は自動調整）"
+              description="1〜256 の範囲で指定（推奨: ローカル 16〜32、L4/A100 時は 64〜256 も可。VRAM不足時は自動調整）"
               value={values.VITPOSE_BATCH_SIZE ?? 4}
               min={1}
-              max={64}
+              max={256}
               step={1}
               unit="枚"
               onChange={(v) => setFieldValue('VITPOSE_BATCH_SIZE', Math.round(v))}

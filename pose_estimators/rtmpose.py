@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import logging
+import os
 import re
 from typing import Any, Optional
 
@@ -257,8 +258,21 @@ class RTMPoseEstimator(BasePoseEstimator):
         free_gb, _ = mem_info
         crop_w, crop_h = self.model_input_size
         area_factor = max(1, crop_w * crop_h) / (192.0 * 256.0)
-        usable_gb = max(0.4, free_gb * 0.85 - 0.4)
-        est_gb_per_frame = 0.028 * area_factor
+        is_windows = os.name == "nt"
+        usable_gb = (
+            max(0.4, free_gb * 0.90 - 0.35)
+            if is_windows
+            else max(0.4, free_gb * 0.94 - 0.25)
+        )
+        base_vram_by_model = {
+            "t": 0.010,
+            "s": 0.012,
+            "m": 0.015,
+            "l": 0.020,
+            "x": 0.028,
+        }
+        pose_model = str(self._selection.get("pose_model", "x")).lower()
+        est_gb_per_frame = base_vram_by_model.get(pose_model, 0.022) * area_factor
         safe_max = max(1, int(usable_gb / max(est_gb_per_frame, 1e-4)))
         if requested > safe_max:
             print(
