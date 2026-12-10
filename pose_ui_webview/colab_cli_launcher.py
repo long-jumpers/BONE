@@ -1099,7 +1099,7 @@ else:
                 new_args = [colab_path, "new", "-s", self.session_name, "--gpu", target_gpu]
                 if target_high_mem:
                     new_args.append("--high-mem")
-                new_res = self._run_cmd(new_args, timeout=120.0)
+                new_res = self._run_cmd(new_args, timeout=300.0)
                 if new_res.returncode != 0:
                     combined_new = f"{new_res.stdout or ''}\n{new_res.stderr or ''}"
                     raise self._translate_new_session_error(combined_new, target_gpu)
