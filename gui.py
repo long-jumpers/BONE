@@ -582,6 +582,7 @@ def normalize_colab_metadata_files(
     local_video: Path | str,
     settings: dict | None = None,
     execution_target: str = "colab",
+    source_sha256: str | None = None,
 ) -> None:
     """Rewrite Colab-generated metadata.json and summary.txt with real local video metadata."""
     out_dir = Path(output_dir)
@@ -601,7 +602,9 @@ def normalize_colab_metadata_files(
     except Exception:
         return
 
-    sha256_hex = compute_file_sha256(vid_path) if vid_path.is_file() else ""
+    sha256_hex = str(source_sha256 or "").strip().lower()
+    if not sha256_hex and vid_path.is_file():
+        sha256_hex = compute_file_sha256(vid_path)
     video_section = payload.setdefault("video", {})
     video_section["source_path"] = str(vid_path.resolve())
     video_section["video_name"] = vid_path.name
@@ -3200,9 +3203,9 @@ def render_videos_from_data(
                 f"Could not create crop skeleton output video: {output_crop_skeleton_video.resolve()}"
             )
 
-        writer_worker = AsyncVideoWriter(writer, max_queue_size=16)
-        crop_writer_worker = AsyncVideoWriter(crop_writer, max_queue_size=16)
-        crop_skeleton_writer_worker = AsyncVideoWriter(crop_skeleton_writer, max_queue_size=16)
+        writer_worker = AsyncVideoWriter(writer, max_queue_size=8)
+        crop_writer_worker = AsyncVideoWriter(crop_writer, max_queue_size=8)
+        crop_skeleton_writer_worker = AsyncVideoWriter(crop_skeleton_writer, max_queue_size=8)
         black_crop = np.zeros((crop_h, crop_w, 3), dtype=np.uint8)
         last_reported_pct = -1
 
@@ -3459,16 +3462,63 @@ def run_persistent_worker(initial_config: Path | None = None) -> None:
         cache.close()
 
 
+def run_render_worker(config_path: Path) -> None:
+    """Dedicated low-priority subprocess entrypoint for local MP4 rendering."""
+    global _CANCEL_FLAG_FILE
+
+    # Lower OS priority on POSIX (Windows uses BELOW_NORMAL_PRIORITY_CLASS on spawn)
+    if os.name != "nt" and hasattr(os, "nice"):
+        try:
+            os.nice(10)
+        except OSError:
+            pass
+
+    # Cap OpenCV thread pool so background rendering never saturates desktop CPU cores
+    try:
+        cv2.setNumThreads(max(1, (os.cpu_count() or 2) // 2))
+    except Exception:
+        pass
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_cancel_signal)
+            except (ValueError, OSError):
+                pass
+
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+    cancel_file_raw = payload.get("cancel_flag_file")
+    _CANCEL_FLAG_FILE = Path(cancel_file_raw) if cancel_file_raw else None
+    _CANCEL_EVENT.clear()
+
+    try:
+        render_videos_from_data(
+            payload["input_video"],
+            payload["output_directory"],
+            payload.get("settings") or {},
+            cancel_check=_is_cancel_requested,
+        )
+    except AnalysisCancelledError as exc:
+        print(str(exc), flush=True)
+        sys.exit(2)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="動画姿勢推定 GUI / 解析ワーカー")
     parser.add_argument("--analysis-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--persistent-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--render-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--config", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--debug", action="store_true", help="PyWebView デバッグモードを有効にする")
     parser.add_argument("--dev", action="store_true", help="Vite 開発サーバー (http://localhost:5173) に接続する")
     args = parser.parse_args()
     if args.persistent_worker:
         run_persistent_worker(args.config)
+    elif args.render_worker:
+        if args.config is None:
+            parser.error("ローカル書き出しワーカーには --config が必要です")
+        run_render_worker(args.config)
     elif args.analysis_worker:
         if args.config is None:
             parser.error("解析ワーカーには --config が必要です")

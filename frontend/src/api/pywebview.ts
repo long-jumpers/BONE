@@ -184,6 +184,40 @@ export function subscribeToJobLog(
   };
 }
 
+export function subscribeToJobLogBatch(
+  callback: (entries: Array<{ jobId: string; logLine: string }>) => void
+): () => void {
+  const singleDedup = new EventDeduplicator(80);
+  const emitSingle = (jobId: string, logLine: string) => {
+    if (singleDedup.isDuplicate(`log:${jobId}:${logLine}`)) return;
+    callback([{ jobId, logLine }]);
+  };
+  const handler = (e: Event) => {
+    const detail = (e as CustomEvent).detail;
+    if (detail) {
+      emitSingle(detail.jobId, detail.logLine);
+    }
+  };
+  window.addEventListener('pywebview:job-log', handler);
+  const oldLogFn = window.onJobLog;
+  window.onJobLog = (jobId, line) => {
+    emitSingle(jobId, line);
+    if (oldLogFn) oldLogFn(jobId, line);
+  };
+  const oldBatchFn = window.onJobLogBatch;
+  window.onJobLogBatch = (entries) => {
+    if (Array.isArray(entries) && entries.length > 0) {
+      callback(entries);
+    }
+    if (oldBatchFn) oldBatchFn(entries);
+  };
+  return () => {
+    window.removeEventListener('pywebview:job-log', handler);
+    window.onJobLog = oldLogFn;
+    window.onJobLogBatch = oldBatchFn;
+  };
+}
+
 export function subscribeToJobFinished(
   callback: (jobId: string, returnCode: number) => void
 ): () => void {
@@ -244,30 +278,40 @@ export function subscribeToQueueUpdate(
     outputRoot?: string
   ) => void
 ): () => void {
-  const dedup = new EventDeduplicator(80);
-  const emit = (
+  const eventDedup = new EventDeduplicator(80);
+  const legacyJobsDedup = new EventDeduplicator(80);
+  const buildJobsSig = (jobs: ReservationJob[] | undefined) =>
+    jobs?.map((j) => `${j.id}_${j.state}_${j.local_rendering ? '1' : '0'}_${j.output_path}`).join(',') ?? '';
+
+  const emitEvent = (
     jobs: ReservationJob[],
     activeJobId: string | null | undefined,
     queueActive: boolean | undefined,
-    outputRoot: string | undefined,
-    source: 'event' | 'legacy'
+    outputRoot: string | undefined
   ) => {
-    const jobsSig = jobs?.map((j) => `${j.id}_${j.state}_${j.local_rendering ? '1' : '0'}_${j.output_path}`).join(',') ?? '';
-    const signature = `queue:${source}:${activeJobId ?? ''}:${queueActive ?? ''}:${outputRoot ?? ''}:${jobs?.length ?? 0}:${jobsSig}`;
-    if (dedup.isDuplicate(signature)) return;
+    const jobsSig = buildJobsSig(jobs);
+    const signature = `queue:${activeJobId ?? ''}:${queueActive ?? ''}:${outputRoot ?? ''}:${jobs?.length ?? 0}:${jobsSig}`;
+    if (eventDedup.isDuplicate(signature)) return;
+    // Mark this jobs snapshot so the immediately following legacy window.onQueueUpdated is skipped
+    legacyJobsDedup.isDuplicate(`jobs:${jobs?.length ?? 0}:${jobsSig}`);
     callback(jobs, activeJobId, queueActive, outputRoot);
+  };
+  const emitLegacy = (jobs: ReservationJob[]) => {
+    const jobsSig = buildJobsSig(jobs);
+    if (legacyJobsDedup.isDuplicate(`jobs:${jobs?.length ?? 0}:${jobsSig}`)) return;
+    callback(jobs, undefined, undefined, undefined);
   };
   const handler = (e: Event) => {
     const detail = (e as CustomEvent).detail;
     if (detail) {
-      emit(detail.jobs, detail.active_job_id ?? null, detail.queue_active, detail.output_root, 'event');
+      emitEvent(detail.jobs, detail.active_job_id ?? null, detail.queue_active, detail.output_root);
     }
   };
   window.addEventListener('pywebview:queue-update', handler);
   const oldFn = window.onQueueUpdated;
   window.onQueueUpdated = (jobs) => {
     // Legacy callback carries jobs only; avoid clobbering activeJobId/queueActive with null/false
-    emit(jobs, undefined, undefined, undefined, 'legacy');
+    emitLegacy(jobs);
     if (oldFn) oldFn(jobs);
   };
   return () => {

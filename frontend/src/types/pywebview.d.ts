@@ -88,6 +88,7 @@ declare global {
     };
     onJobProgress?: (jobId: string, progressPct: number, phase: string) => void;
     onJobLog?: (jobId: string, logLine: string) => void;
+    onJobLogBatch?: (entries: Array<{ jobId: string; logLine: string }>) => void;
     onJobFinished?: (jobId: string, returnCode: number) => void;
     onJobStarted?: (jobId: string, videoName: string, outputPath: string) => void;
     onQueueStatusChanged?: (isActive: boolean, activeJobId: string | null) => void;

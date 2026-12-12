@@ -18,7 +18,7 @@ import {
   isPyWebViewHost,
   subscribeToFilesDropped,
   subscribeToJobFinished,
-  subscribeToJobLog,
+  subscribeToJobLogBatch,
   subscribeToJobProgress,
   subscribeToJobStarted,
   subscribeToQueueStatus,
@@ -350,21 +350,24 @@ export const App: React.FC = () => {
       setPhaseCode(phase);
     });
 
-    const unsubLog = subscribeToJobLog((jobId, logLine) => {
-      const isHeading = logLine.trim().startsWith('---');
-      const isError = /error|エラー|失敗|traceback/i.test(logLine);
-      const isSystem = logLine.trim().startsWith('[');
-
-      const newEntry: LogEntry = {
-        id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-        jobId,
-        text: logLine,
-        tag: isHeading ? 'heading' : isError ? 'error' : isSystem ? 'system' : 'default',
-        timestamp: new Date().toLocaleTimeString(),
-      };
+    const unsubLog = subscribeToJobLogBatch((entries) => {
+      const now = Date.now();
+      const timeStr = new Date().toLocaleTimeString();
+      const mapped: LogEntry[] = entries.map(({ jobId, logLine }, idx) => {
+        const isHeading = logLine.trim().startsWith('---');
+        const isError = /error|エラー|失敗|traceback/i.test(logLine);
+        const isSystem = logLine.trim().startsWith('[');
+        return {
+          id: `log-${now}-${idx}-${Math.random().toString(36).substring(2, 7)}`,
+          jobId,
+          text: logLine,
+          tag: isHeading ? 'heading' : isError ? 'error' : isSystem ? 'system' : 'default',
+          timestamp: timeStr,
+        };
+      });
 
       setLogs((prev) => {
-        const next = [...prev, newEntry];
+        const next = [...prev, ...mapped];
         return next.length > 1000 ? next.slice(-1000) : next;
       });
     });
@@ -459,10 +462,6 @@ export const App: React.FC = () => {
 
   const pendingCount = useMemo(
     () => queue.filter((j) => j.state === 'pending').length,
-    [queue]
-  );
-  const doneCount = useMemo(
-    () => queue.filter((j) => j.state === 'done').length,
     [queue]
   );
   const failedCount = useMemo(
@@ -933,7 +932,6 @@ export const App: React.FC = () => {
               <div className="col-span-8 min-h-0 flex flex-col gap-3">
                 <StatusSummaryStrip
                   pendingCount={pendingCount}
-                  doneCount={doneCount}
                   failedCount={failedCount}
                   isProcessing={isProcessing}
                   isStopping={isStopping}

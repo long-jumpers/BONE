@@ -82,6 +82,7 @@ class ReservationQueue:
             if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('jobs'), list):
                 raise ValueError('予約ファイルの形式を読み取れません。')
             self.output_root = str(data.get('output_root', output_root))
+            seen_ids = set()
             for record in data['jobs']:
                 job = Reservation(**record)
                 # Convert both old stop states and an unfinished previous run to pending.
@@ -96,9 +97,13 @@ class ReservationQueue:
                     raise ValueError('予約IDが不正です。')
                 if not job.video.name or not job.output.name:
                     raise ValueError('入力動画または出力先が不正です。')
+                if job.id in seen_ids:
+                    raise ValueError('予約IDが重複しています。')
+                seen_ids.add(job.id)
+                if job.state == 'done':
+                    migrated = True
+                    continue
                 self.jobs.append(job)
-            if len({job.id for job in self.jobs}) != len(self.jobs):
-                raise ValueError('予約IDが重複しています。')
             for job_id in reversed(resume_ids):
                 self.prioritize_pending(job_id)
             if migrated:
@@ -200,6 +205,7 @@ class ReservationQueue:
         if job is None:
             return None
         job.state, job.error = 'done', ''
+        self.jobs = [j for j in self.jobs if j.id != job_id]
         self.save()
         return job
 

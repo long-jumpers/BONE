@@ -209,6 +209,7 @@ class BackendApi:
                 colab_config_provider=self.get_colab_config,
                 colab_session_preparer=self._prepare_cli_ssh_session,
                 colab_activity_callback=self.colab_cli_launcher.mark_activity,
+                on_job_pruned=self.prune_job_caches,
             )
         else:
             if getattr(self.worker_manager, "_job_serializer", None) is None:
@@ -219,6 +220,8 @@ class BackendApi:
                 self.worker_manager._colab_session_preparer = self._prepare_cli_ssh_session
             if getattr(self.worker_manager, "_colab_activity_callback", None) is None:
                 self.worker_manager._colab_activity_callback = self.colab_cli_launcher.mark_activity
+            if getattr(self.worker_manager, "_on_job_pruned", None) is None:
+                self.worker_manager._on_job_pruned = self.prune_job_caches
 
         # Fallback state flags if worker_manager not used directly
         self._is_processing = False
@@ -1208,6 +1211,17 @@ class BackendApi:
                 logger.warning("Could not read settings from %s (%s); using defaults", self.settings_file, exc)
         return gui.normalize_legacy_rtmlib_settings(clean_defaults)
 
+    def prune_job_caches(self) -> None:
+        """Prunes cached thumbnails for removed or completed jobs to conserve RAM and IPC size."""
+        with self._lock:
+            active_ids = {j.id for j in self.reservations.snapshot_jobs()}
+            if self.thumbnail_provider and hasattr(self.thumbnail_provider, "prune"):
+                self.thumbnail_provider.prune(active_ids)
+            for stale_id in list(self._thumbnails.keys()):
+                if stale_id not in active_ids:
+                    self._thumbnails.pop(stale_id, None)
+                    self._thumb_info.pop(stale_id, None)
+
     def _push_queue_update(self) -> None:
         """Pushes queue snapshot update event to webview window outside locks."""
         with self._lock:
@@ -1225,17 +1239,18 @@ class BackendApi:
             "output_root": output_root,
         }
         escaped_payload = json.dumps(payload, ensure_ascii=False)
-        escaped_jobs = json.dumps(jobs_payload, ensure_ascii=False)
         js = (
-            f"if (typeof window.onQueueUpdated === 'function') {{ "
-            f"  window.onQueueUpdated({escaped_jobs}); "
-            f"}} "
-            f"if (typeof window.__onBackendEvent === 'function') {{ "
-            f"  window.__onBackendEvent('queue_update', {escaped_payload}); "
-            f"}} "
-            f"window.dispatchEvent(new CustomEvent('pywebview:queue-update', {{ "
-            f"  detail: {escaped_payload} "
-            f"}}));"
+            f"(function(p) {{ "
+            f"  window.dispatchEvent(new CustomEvent('pywebview:queue-update', {{ "
+            f"    detail: p "
+            f"  }})); "
+            f"  if (typeof window.__onBackendEvent === 'function') {{ "
+            f"    window.__onBackendEvent('queue_update', p); "
+            f"  }} "
+            f"  if (typeof window.onQueueUpdated === 'function') {{ "
+            f"    window.onQueueUpdated(p.jobs); "
+            f"  }} "
+            f"}})({escaped_payload});"
         )
         try:
             window.evaluate_js(js)

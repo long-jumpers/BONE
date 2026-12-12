@@ -5,7 +5,6 @@ import { StatusBadge, StatusBadgeState } from '../left_monitor/StatusBadge';
 
 export interface StatusSummaryStripProps {
   pendingCount: number;
-  doneCount: number;
   failedCount: number;
   isProcessing: boolean;
   isStopping: boolean;
@@ -53,7 +52,6 @@ function formatYoloShort(model?: string): string {
 
 export const StatusSummaryStrip: React.FC<StatusSummaryStripProps> = ({
   pendingCount,
-  doneCount,
   failedCount,
   isProcessing,
   isStopping,
@@ -124,7 +122,6 @@ export const StatusSummaryStrip: React.FC<StatusSummaryStripProps> = ({
         </div>
 
         <div className="pt-2.5 mt-3 border-t border-black/[0.06] flex items-center gap-3 text-[11px] tabular-nums">
-          <span className="text-[#71717A]">完了 {doneCount}件</span>
           <span className={failedCount > 0 ? 'text-[#B91C1C] font-medium' : 'text-[#A1A1AA]'}>
             失敗 {failedCount}件
           </span>

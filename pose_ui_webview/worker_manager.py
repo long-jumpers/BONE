@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -40,6 +41,8 @@ class AnalysisWorkerManager:
         colab_client_factory: Optional[Callable[[str, str], Any]] = None,
         colab_session_preparer: Optional[Callable[[dict[str, Any], Callable[[str], None], threading.Event], dict[str, Any]]] = None,
         colab_activity_callback: Optional[Callable[[], None]] = None,
+        on_job_pruned: Optional[Callable[[], None]] = None,
+        local_render_runner: Optional[Callable[[Reservation, Callable[[], bool]], int]] = None,
     ) -> None:
         self.base_dir = Path(base_dir).resolve()
         self.reservations = reservations
@@ -50,6 +53,8 @@ class AnalysisWorkerManager:
         self._colab_client_factory = colab_client_factory
         self._colab_session_preparer = colab_session_preparer
         self._colab_activity_callback = colab_activity_callback
+        self._on_job_pruned = on_job_pruned
+        self._local_render_runner = local_render_runner
 
         # Concurrency & state controls
         self._state_lock = threading.Lock()
@@ -67,8 +72,14 @@ class AnalysisWorkerManager:
         self._local_rendering_ids: list[str] = []
         self._local_render_executor: Optional[ThreadPoolExecutor] = None
         self._local_render_futures: dict[str, Future[int]] = {}
+        self._active_render_procs: dict[str, tuple[subprocess.Popen[str], Path]] = {}
         self._active_remote_job_id: Optional[str] = None
         self._active_colab_client: Optional[Any] = None
+
+        # Coalesced log push buffer to avoid synchronous evaluate_js bursts
+        self._log_batch_lock = threading.Lock()
+        self._log_batch_queue: list[tuple[str, str]] = []
+        self._log_flush_timer: Optional[threading.Timer] = None
 
     @property
     def local_rendering_job_ids(self) -> set[str]:
@@ -117,6 +128,8 @@ class AnalysisWorkerManager:
             return {"status": "started", "job_id": pending.id}
 
     DEFAULT_CANCEL_GRACE_SEC = 1.5
+    LOG_BATCH_FLUSH_SEC = 0.04
+    LOG_BATCH_MAX_SIZE = 32
 
     def _escalate_cancel(
         self,
@@ -211,6 +224,32 @@ class AnalysisWorkerManager:
             render_executor = self._local_render_executor
             self._local_render_executor = None
             render_futures = list(self._local_render_futures.values())
+            active_renders = list(self._active_render_procs.values())
+
+        # Cooperatively signal any active local render subprocesses to cancel
+        for rproc, rcancel in active_renders:
+            try:
+                rcancel.parent.mkdir(parents=True, exist_ok=True)
+                rcancel.write_text("cancel\n", encoding="utf-8")
+            except OSError:
+                pass
+            if rproc.poll() is None:
+                try:
+                    rproc.wait(timeout=min(1.0, max(0.2, timeout_sec / 2.0)))
+                except subprocess.TimeoutExpired:
+                    try:
+                        rproc.terminate()
+                        rproc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            rproc.kill()
+                            rproc.wait()
+                        except OSError:
+                            pass
+                    except OSError:
+                        pass
+                except OSError:
+                    pass
 
         if proc is not None and proc.poll() is None:
             try:
@@ -248,6 +287,8 @@ class AnalysisWorkerManager:
                     fut.result(timeout=rem)
                 except Exception:
                     pass
+
+        self._cancel_log_flush_timer()
 
         # Fallback revert ONLY if worker loop has already exited cleanly
         if thread is None or not thread.is_alive():
@@ -314,7 +355,14 @@ class AnalysisWorkerManager:
             else:
                 self._push_log("", "すべての待機予約の解析が終了しました。\n")
 
-    def _submit_local_render(self, job: Reservation, log_path: Path) -> Optional[Future[int]]:
+    def _notify_job_pruned(self) -> None:
+        if callable(self._on_job_pruned):
+            try:
+                self._on_job_pruned()
+            except Exception:
+                pass
+
+    def _submit_local_render(self, job: Reservation) -> Optional[Future[int]]:
         """Queues a post-inference local MP4 render task independent of queue stop requests."""
         with self._state_lock:
             if self._shutdown_event.is_set():
@@ -326,7 +374,7 @@ class AnalysisWorkerManager:
                 )
             if job.id not in self._local_rendering_ids:
                 self._local_rendering_ids.append(job.id)
-            fut = self._local_render_executor.submit(self._run_local_render_task, job, log_path)
+            fut = self._local_render_executor.submit(self._run_local_render_task, job)
             self._local_render_futures[job.id] = fut
 
         self._push_log(
@@ -346,6 +394,7 @@ class AnalysisWorkerManager:
         """Finalizes a background local MP4 render independently of Colab inference stop state."""
         if exit_code == 0:
             self.reservations.mark_job_done(job.id)
+            self._notify_job_pruned()
             self._push_log(job.id, f"--- ローカル動画書き出し完了: {job.video.name} ---\n")
         elif self._shutdown_event.is_set():
             self.reservations.revert_job_pending(job.id, prioritize=True)
@@ -357,7 +406,82 @@ class AnalysisWorkerManager:
 
         self._push_queue_update()
 
-    def _run_local_render_task(self, job: Reservation, log_path: Path) -> int:
+    def _spawn_render_worker_process(self, config_path: Path) -> subprocess.Popen[str]:
+        gui_script = self.base_dir / "gui.py"
+        if not gui_script.is_file():
+            gui_script = Path(gui.__file__).resolve()
+        cmd = [
+            sys.executable,
+            "-u",
+            "-X", "utf8",
+            str(gui_script),
+            "--render-worker",
+            "--config",
+            str(config_path),
+        ]
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+            )
+        return subprocess.Popen(
+            cmd,
+            cwd=str(gui_script.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=creationflags,
+        )
+
+    def _run_local_render_subprocess(self, job: Reservation) -> tuple[int, Optional[str]]:
+        """Execute gui.render_videos_from_data inside a dedicated below-normal subprocess."""
+        with tempfile.TemporaryDirectory(prefix="rtmlib_render_") as tmpdir:
+            tmp_root = Path(tmpdir)
+            cfg_path = tmp_root / "render_config.json"
+            cancel_file = tmp_root / "render.cancel"
+            serialized_settings = {
+                k: (str(v) if isinstance(v, Path) else v)
+                for k, v in (job.settings or {}).items()
+            }
+            write_json(
+                cfg_path,
+                {
+                    "input_video": str(job.video),
+                    "output_directory": str(job.output),
+                    "settings": serialized_settings,
+                    "cancel_flag_file": str(cancel_file),
+                },
+            )
+            proc = self._spawn_render_worker_process(cfg_path)
+            with self._state_lock:
+                self._active_render_procs[job.id] = (proc, cancel_file)
+            try:
+                if self._shutdown_event.is_set():
+                    try:
+                        cancel_file.write_text("cancel\n", encoding="utf-8")
+                    except OSError:
+                        pass
+                out_text, _ = proc.communicate()
+                rc = int(proc.returncode if proc.returncode is not None else 1)
+            finally:
+                with self._state_lock:
+                    self._active_render_procs.pop(job.id, None)
+
+        if rc == 0:
+            return 0, None
+        if self._shutdown_event.is_set() or rc == 2:
+            return -1, None
+        tail = (out_text or "").strip()[-1200:]
+        err_msg = f"ローカル動画書き出しエラー (終了コード: {rc})"
+        if tail:
+            err_msg = f"{err_msg}\n{tail}"
+        return rc, err_msg
+
+    def _run_local_render_task(self, job: Reservation) -> int:
         """Render the 3 MP4s locally from raw video + Colab-downloaded NPZ/CSV data.
 
         This task intentionally ignores `_stop_requested` (user's 'Cancel Analysis' button)
@@ -369,13 +493,10 @@ class AnalysisWorkerManager:
         try:
             if self._shutdown_event.is_set():
                 exit_code = -1
+            elif callable(self._local_render_runner):
+                exit_code = int(self._local_render_runner(job, lambda: self._shutdown_event.is_set()))
             else:
-                gui.render_videos_from_data(
-                    job.video,
-                    job.output,
-                    job.settings,
-                    cancel_check=lambda: self._shutdown_event.is_set(),
-                )
+                exit_code, err_msg = self._run_local_render_subprocess(job)
         except Exception as exc:
             if isinstance(exc, gui.AnalysisCancelledError) or self._shutdown_event.is_set():
                 exit_code = -1
@@ -433,9 +554,6 @@ class AnalysisWorkerManager:
 
         with self._state_lock:
             self._active_colab_client = client
-
-        log_dir = self.base_dir / ".analysis_jobs" / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
 
         prefetch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ColabPrefetch")
         prefetch_futures: dict[str, Future[tuple[str, bool]]] = {}
@@ -511,7 +629,6 @@ class AnalysisWorkerManager:
 
                 self._notify_colab_activity()
                 self.reservations.mark_job_running(job.id, output_names=self._output_names_fn)
-                log_path = log_dir / f"{job.id}.log"
                 self._push_started(job.id, job.video.name, str(job.output))
                 self._push_queue_status(True, job.id)
                 self._push_queue_update()
@@ -550,32 +667,26 @@ class AnalysisWorkerManager:
                     with self._state_lock:
                         self._active_remote_job_id = remote_job_id
 
-                    with open(log_path, "w", encoding="utf-8") as log_file:
-                        def _on_progress(pct: float, phase: str) -> None:
-                            self._notify_colab_activity()
-                            line = f"PROGRESS:{pct}:{phase}\n"
-                            log_file.write(line)
-                            log_file.flush()
-                            self._push_progress(job.id, pct, phase)
+                    def _on_progress(pct: float, phase: str) -> None:
+                        self._notify_colab_activity()
+                        self._push_progress(job.id, pct, phase)
 
-                        def _on_log(line: str) -> None:
-                            self._notify_colab_activity()
-                            log_file.write(line)
-                            log_file.flush()
-                            job_tail.append(line)
-                            if len(job_tail) > 24:
-                                del job_tail[:-24]
-                            with self._state_lock:
-                                self._tail_buffer.append(line)
-                                self._tail_buffer = self._tail_buffer[-16:]
-                            self._push_log(job.id, line)
+                    def _on_log(line: str) -> None:
+                        self._notify_colab_activity()
+                        job_tail.append(line)
+                        if len(job_tail) > 24:
+                            del job_tail[:-24]
+                        with self._state_lock:
+                            self._tail_buffer.append(line)
+                            self._tail_buffer = self._tail_buffer[-16:]
+                        self._push_log(job.id, line)
 
-                        code = client.stream_job_events(
-                            remote_job_id,
-                            on_progress=_on_progress,
-                            on_log=_on_log,
-                            cancel_event=self._stop_requested,
-                        )
+                    code = client.stream_job_events(
+                        remote_job_id,
+                        on_progress=_on_progress,
+                        on_log=_on_log,
+                        cancel_event=self._stop_requested,
+                    )
 
                     if code == 0 and not self._shutdown_event.is_set():
                         self._push_log(job.id, f"--- Colab 推論完了。ZIP 結果を取得しています: {job.video.name} ---\n")
@@ -590,10 +701,11 @@ class AnalysisWorkerManager:
                                 job.video,
                                 job.settings,
                                 execution_target="colab",
+                                source_sha256=sha256,
                             )
                         except Exception as meta_exc:
                             logger.warning("Failed to normalize Colab metadata for %s: %s", job.id, meta_exc)
-                        self._submit_local_render(job, log_path)
+                        self._submit_local_render(job)
                         if self._stop_requested.is_set():
                             break
                         continue
@@ -733,9 +845,10 @@ class AnalysisWorkerManager:
         proc.stdin.write(f"RUN_JOB:{config_path}\n")
         proc.stdin.flush()
 
-    def _consume_worker_line(self, job_id: str, line: str, log_file) -> None:
-        log_file.write(line)
-        log_file.flush()
+    def _consume_worker_line(self, job_id: str, line: str, log_file=None) -> None:
+        if log_file is not None:
+            log_file.write(line)
+            log_file.flush()
 
         with self._state_lock:
             self._tail_buffer.append(line)
@@ -766,66 +879,55 @@ class AnalysisWorkerManager:
             self._push_queue_update()
             return
 
-        # Write config JSON + reset per-job cooperative cancel flag file
-        config_dir = self.base_dir / ".analysis_jobs" / "configs"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        config_path = config_dir / f"{job.id}.json"
-        cancel_file = config_path.with_suffix(".cancel")
-        try:
-            if cancel_file.exists():
-                cancel_file.unlink()
-        except OSError:
-            pass
+        # Store ephemeral per-job config & cancel flag in OS temp dir (cleaned up immediately on exit)
+        with tempfile.TemporaryDirectory(prefix="rtmlib_job_") as tmpdir:
+            config_dir = Path(tmpdir)
+            config_path = config_dir / f"{job.id}.json"
+            cancel_file = config_path.with_suffix(".cancel")
 
-        with self._state_lock:
-            self._current_cancel_file = cancel_file
-
-        # Update state (including destination collision check) to running atomically
-        self.reservations.mark_job_running(job.id, output_names=self._output_names_fn)
-
-        clean_settings = {k: v for k, v in job.settings.items() if k in set(getattr(gui, "ENGINE_DEFAULTS", {}))}
-        clean_settings["__CANCEL_FLAG_FILE__"] = str(cancel_file)
-        write_json(config_path, clean_settings)
-
-        # Ensure logs directory
-        log_dir = self.base_dir / ".analysis_jobs" / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / f"{job.id}.log"
-
-        # Telemetry: announce job start
-        self._push_started(job.id, job.video.name, str(job.output))
-        self._push_queue_status(True, job.id)
-        self._push_queue_update()
-        self._push_log(job.id, f"\n--- 解析開始: {job.video.name} ---\n入力: {job.video}\n出力: {job.output}\n")
-
-        # Check cancellation before launching process
-        if self._stop_requested.is_set():
-            self.reservations.revert_job_pending(job.id, prioritize=True)
             with self._state_lock:
-                self._current_cancel_file = None
-            self._push_finished(job.id, -1)
+                self._current_cancel_file = cancel_file
+
+            # Update state (including destination collision check) to running atomically
+            self.reservations.mark_job_running(job.id, output_names=self._output_names_fn)
+
+            clean_settings = {k: v for k, v in job.settings.items() if k in set(getattr(gui, "ENGINE_DEFAULTS", {}))}
+            clean_settings["__CANCEL_FLAG_FILE__"] = str(cancel_file)
+            write_json(config_path, clean_settings)
+
+            # Telemetry: announce job start
+            self._push_started(job.id, job.video.name, str(job.output))
+            self._push_queue_status(True, job.id)
             self._push_queue_update()
-            return
+            self._push_log(job.id, f"\n--- 解析開始: {job.video.name} ---\n入力: {job.video}\n出力: {job.output}\n")
 
-        with self._state_lock:
-            proc = self._current_process
-            persistent = self._persistent_mode
+            # Check cancellation before launching process
+            if self._stop_requested.is_set():
+                self.reservations.revert_job_pending(job.id, prioritize=True)
+                with self._state_lock:
+                    self._current_cancel_file = None
+                self._push_finished(job.id, -1)
+                self._push_queue_update()
+                return
 
-        reused = (
-            proc is not None
-            and persistent is True
-            and proc.poll() is None
-            and proc.stdin is not None
-        )
-        if proc is not None and not reused:
-            self._shutdown_persistent_worker()
-            proc = None
-            persistent = None
+            with self._state_lock:
+                proc = self._current_process
+                persistent = self._persistent_mode
 
-        code = -1
-        job_done_received = False
-        try:
-            with open(log_path, "w", encoding="utf-8") as log_file:
+            reused = (
+                proc is not None
+                and persistent is True
+                and proc.poll() is None
+                and proc.stdin is not None
+            )
+            if proc is not None and not reused:
+                self._shutdown_persistent_worker()
+                proc = None
+                persistent = None
+
+            code = -1
+            job_done_received = False
+            try:
                 if proc is not None:
                     try:
                         self._send_run_job(proc, config_path)
@@ -867,42 +969,42 @@ class AnalysisWorkerManager:
                             code = 1
                         job_done_received = True
                         break
-                    self._consume_worker_line(job.id, line, log_file)
+                    self._consume_worker_line(job.id, line)
 
                 if not job_done_received:
                     code = proc.wait()
-        except Exception as exc:
-            logger.exception("Worker execution exception for job %s: %s", job.id, exc)
-            if proc is not None and proc.poll() is None:
+            except Exception as exc:
+                logger.exception("Worker execution exception for job %s: %s", job.id, exc)
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    except OSError:
+                        pass
+                self._push_log(job.id, f"起動/実行エラー: {exc}\n")
+                code = -1
+            finally:
+                with self._state_lock:
+                    self._current_cancel_file = None
                 try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+                    if cancel_file.exists():
+                        cancel_file.unlink()
                 except OSError:
                     pass
-            self._push_log(job.id, f"起動/実行エラー: {exc}\n")
-            code = -1
-        finally:
-            with self._state_lock:
-                self._current_cancel_file = None
-            try:
-                if cancel_file.exists():
-                    cancel_file.unlink()
-            except OSError:
-                pass
-            if not job_done_received or not persistent or proc is None or proc.poll() is not None:
-                if proc is not None:
-                    for stream in (proc.stdin, proc.stdout):
-                        if stream is not None:
-                            try:
-                                stream.close()
-                            except Exception:
-                                pass
-                with self._state_lock:
-                    self._current_process = None
-                    self._persistent_mode = None
+                if not job_done_received or not persistent or proc is None or proc.poll() is not None:
+                    if proc is not None:
+                        for stream in (proc.stdin, proc.stdout):
+                            if stream is not None:
+                                try:
+                                    stream.close()
+                                except Exception:
+                                    pass
+                    with self._state_lock:
+                        self._current_process = None
+                        self._persistent_mode = None
 
         # Finalize job outcome
         self._finalize_job_state(job, code)
@@ -922,6 +1024,7 @@ class AnalysisWorkerManager:
 
         if exit_code == 0:
             self.reservations.mark_job_done(job.id)
+            self._notify_job_pruned()
             if emit_progress:
                 self._push_progress(job.id, 100.0, "完了")
             self._push_log(job.id, f"--- 解析完了: {job.video.name} ---\n")
@@ -973,23 +1076,68 @@ class AnalysisWorkerManager:
         )
         self._evaluate_js(code)
 
-    def _push_log(self, job_id: str, line: str) -> None:
-        escaped_id = json.dumps(job_id)
-        escaped_line = json.dumps(line)
+    def _cancel_log_flush_timer(self) -> None:
+        with self._log_batch_lock:
+            timer = self._log_flush_timer
+            self._log_flush_timer = None
+            self._log_batch_queue.clear()
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _flush_log_batch(self) -> None:
+        with self._log_batch_lock:
+            timer = self._log_flush_timer
+            self._log_flush_timer = None
+            if not self._log_batch_queue:
+                batch: list[tuple[str, str]] = []
+            else:
+                batch = self._log_batch_queue
+                self._log_batch_queue = []
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        if not batch:
+            return
+
+        entries = [{"jobId": jid, "logLine": line} for jid, line in batch]
+        escaped_entries = json.dumps(entries, ensure_ascii=False)
         code = (
-            f"if (typeof window.onJobLog === 'function') {{ "
-            f"  window.onJobLog({escaped_id}, {escaped_line}); "
-            f"}} "
-            f"if (typeof window.__onBackendEvent === 'function') {{ "
-            f"  window.__onBackendEvent('log', {{jobId: {escaped_id}, logLine: {escaped_line}}}); "
-            f"}} "
-            f"window.dispatchEvent(new CustomEvent('pywebview:job-log', {{ "
-            f"  detail: {{ jobId: {escaped_id}, logLine: {escaped_line} }} "
-            f"}}));"
+            f"(function(entries) {{ "
+            f"  if (typeof window.onJobLogBatch === 'function') {{ "
+            f"    window.onJobLogBatch(entries); "
+            f"  }} else {{ "
+            f"    for (var i = 0; i < entries.length; i++) {{ "
+            f"      var e = entries[i]; "
+            f"      if (typeof window.onJobLog === 'function') {{ window.onJobLog(e.jobId, e.logLine); }} "
+            f"      if (typeof window.__onBackendEvent === 'function') {{ window.__onBackendEvent('log', e); }} "
+            f"      window.dispatchEvent(new CustomEvent('pywebview:job-log', {{ detail: e }})); "
+            f"    }} "
+            f"  }} "
+            f"}})({escaped_entries});"
         )
         self._evaluate_js(code)
 
+    def _push_log(self, job_id: str, line: str) -> None:
+        flush_now = False
+        with self._log_batch_lock:
+            self._log_batch_queue.append((job_id, line))
+            if len(self._log_batch_queue) >= self.LOG_BATCH_MAX_SIZE:
+                flush_now = True
+            elif self._log_flush_timer is None:
+                timer = threading.Timer(self.LOG_BATCH_FLUSH_SEC, self._flush_log_batch)
+                timer.daemon = True
+                self._log_flush_timer = timer
+                timer.start()
+        if flush_now:
+            self._flush_log_batch()
+
     def _push_finished(self, job_id: str, code: int) -> None:
+        self._flush_log_batch()
         escaped_id = json.dumps(job_id)
         js_code = (
             f"if (typeof window.onJobFinished === 'function') {{ "
@@ -1005,6 +1153,7 @@ class AnalysisWorkerManager:
         self._evaluate_js(js_code)
 
     def _push_started(self, job_id: str, video_name: str, output_path: str) -> None:
+        self._flush_log_batch()
         escaped_id = json.dumps(job_id)
         escaped_name = json.dumps(video_name)
         escaped_out = json.dumps(output_path)
@@ -1022,6 +1171,7 @@ class AnalysisWorkerManager:
         self._evaluate_js(js_code)
 
     def _push_queue_status(self, is_active: bool, active_job_id: Optional[str]) -> None:
+        self._flush_log_batch()
         js_active = "true" if is_active else "false"
         escaped_id = json.dumps(active_job_id)
         js_code = (
@@ -1039,6 +1189,7 @@ class AnalysisWorkerManager:
 
     def _push_queue_update(self) -> None:
         """Pushes serialized jobs snapshot to frontend outside locks."""
+        self._flush_log_batch()
         window = self._get_window()
         if window is None:
             return
@@ -1083,16 +1234,17 @@ class AnalysisWorkerManager:
             "output_root": str(self.reservations.output_root),
         }
         escaped_payload = json.dumps(payload, ensure_ascii=False)
-        escaped_jobs = json.dumps(jobs_payload, ensure_ascii=False)
         js_code = (
-            f"if (typeof window.onQueueUpdated === 'function') {{ "
-            f"  window.onQueueUpdated({escaped_jobs}); "
-            f"}} "
-            f"if (typeof window.__onBackendEvent === 'function') {{ "
-            f"  window.__onBackendEvent('queue_update', {escaped_payload}); "
-            f"}} "
-            f"window.dispatchEvent(new CustomEvent('pywebview:queue-update', {{ "
-            f"  detail: {escaped_payload} "
-            f"}}));"
+            f"(function(p) {{ "
+            f"  window.dispatchEvent(new CustomEvent('pywebview:queue-update', {{ "
+            f"    detail: p "
+            f"  }})); "
+            f"  if (typeof window.__onBackendEvent === 'function') {{ "
+            f"    window.__onBackendEvent('queue_update', p); "
+            f"  }} "
+            f"  if (typeof window.onQueueUpdated === 'function') {{ "
+            f"    window.onQueueUpdated(p.jobs); "
+            f"  }} "
+            f"}})({escaped_payload});"
         )
         self._evaluate_js(js_code)
