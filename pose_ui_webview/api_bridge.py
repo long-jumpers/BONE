@@ -1112,7 +1112,7 @@ class BackendApi:
                 val = int(float(sanitized["VITPOSE_BATCH_SIZE"]))
             except (ValueError, TypeError):
                 val = 4
-            sanitized["VITPOSE_BATCH_SIZE"] = max(1, min(256, val))
+            sanitized["VITPOSE_BATCH_SIZE"] = max(1, min(max_batch, val))
 
         if "POSE_ENGINE" in sanitized:
             sanitized["POSE_ENGINE"] = normalize_pose_engine(sanitized["POSE_ENGINE"])
